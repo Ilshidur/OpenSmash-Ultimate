@@ -65,6 +65,9 @@
 
 extern char **environ;
 
+/* host.c's crash blame asks hle_skyline.c (not linked here) whether a plugin was built for 13.0.4: never, in this test */
+int skyline_plugin_built_for_1304(const char *name, size_t n) { (void)name; (void)n; return 0; }
+
 /* (runtime/macos: not in windows.h, the shim's own) */
 int rt_ww_fault(void *address);
 const char *rt_futex_mode(void);
@@ -1294,6 +1297,7 @@ u64 rt_guest_copy(const void *data, size_t size);
 DWORD kernel_lock_owner(void);
 
 /* what the rest of the runtime would give the loader and kernel */
+void perf_session_clean_exit(void) {}   /* (debug_perf_session.c: kernel.c's svcExitProcess, a clean end) */
 u64 gpu_stat_batches, gpu_stat_lists, gpu_stat_draws, gpu_stat_dispatches, gfx_stat_dispatched, gfx_stat_residents, gfx_stat_residents_retired, gfx_stat_clears,
     gfx_stat_drawn, gfx_stat_skipped, gfx_stat_shaders, gfx_stat_shader_failures, gfx_stat_textures, gfx_stat_unpacked, gfx_stat_watch_us,
     gfx_skip_shader, gfx_skip_topology, gfx_skip_target, gfx_stat_unmap_dropped;
@@ -1541,6 +1545,7 @@ static void test_host(void) {
     write_images(path);
     static char out[1 << 17];
     unsetenv("SSBU_FIXED_SEED");   /* (set only for the SSBU_CWD run, below) */
+    setenv("SSBU_DCDEFER_ALL", "0", 1);   /* (0.5.5 keeps given-back memory committed outside fights; this checks the decommit) */
     int status = run_game(dir, "crash", out, sizeof out);
     if (getenv("SHIMTEST_VERBOSE")) printf("%s", out);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 5, "the game's exit status %#x (want 5: a crash report)", status);

@@ -4,8 +4,15 @@
 #   OpenSmash-macos-arm64.tar.gz,          tools/publish_avalonia.py), each built on its own system (a macOS program
 #   OpenSmash-macos-x64.tar.gz             must be signed there); tools/launcher_fetch.py installs it
 #   opensmash-runtime-windows-<isa>.zip    the prebuilt runtime (runtime-release.yml, the same commit)
+#   OpenSmash-vX.Y.Z-Windows-x64.zip       stable releases: RecompLauncher's package, the project with OpenSmash.exe
+#                                          (tools/make_recomplauncher_zip.py)
 #   opensmash-release.json, SHA256SUMS     what the launcher reads (tools/release/make_release.py): versions, SHA-256s,
 #                                          the official lobby, the lowest online level it lets in
+#   opensmash-fighter-icons.zip            (v0.5.5) the fighter icons (tools/release/fighter_icons.py): one download of
+#                                          SSBU Arena's pack per release (else the previous release's asset), never
+#                                          committed; also inside the Windows-x64 zip and the Linux and macOS archives.
+#                                          The launchers read it instead of asking ssbuarena.com for every icon
+#                                          (OpenSmash.Core/Fighters.cs). Variable OPENSMASH_RELEASE_ICONS=0: none, as 0.5.4.
 # Nothing in it comes from the game: the whole history is checked first (check_no_game_data.py) and every file of
 # the release is audited again before the draft is made. A person publishes the draft (and marks it Latest for the
 # stable channel); players' launchers only see published releases.
@@ -15,6 +22,7 @@
 #   OPENSMASH_SIGNIN_PAGE, OPENSMASH_ACCOUNT_PAGE    optional: a site sign-in page, the account page
 #   OPENSMASH_LOBBY                                  the official lobby, HOST:PORT
 #   OPENSMASH_MIN_CLIENT_LEVEL                       the lowest online level the lobby lets in (runtime/net.h)
+#   OPENSMASH_RELEASE_ICONS                          optional: 0 = no fighter icons in the release (default: they are)
 name: Release
 
 on:
@@ -56,6 +64,33 @@ jobs:
     with:
       ref: ${{ needs.check.outputs.tag }}   # (workflow_dispatch: the tag's commit, not the branch the run started from)
 
+  icons:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        if: (vars.OPENSMASH_RELEASE_ICONS || 'on') != '0'
+        with:
+          ref: ${{ needs.check.outputs.tag }}
+      - name: The fighter icons (opensmash-fighter-icons.zip)
+        if: (vars.OPENSMASH_RELEASE_ICONS || 'on') != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          if ! python3 -I tools/release/fighter_icons.py fetch dist/opensmash-fighter-icons.zip; then
+            echo "::warning::SSBU Arena's icon pack could not be read: the previous release's icons instead"
+            mkdir -p "$RUNNER_TEMP/previous"
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern opensmash-fighter-icons.zip --dir "$RUNNER_TEMP/previous"
+            python3 -I tools/release/fighter_icons.py repack "$RUNNER_TEMP/previous/opensmash-fighter-icons.zip" dist/opensmash-fighter-icons.zip
+          fi
+      - uses: actions/upload-artifact@v4
+        if: (vars.OPENSMASH_RELEASE_ICONS || 'on') != '0'
+        with:
+          name: release-icons
+          path: dist/opensmash-fighter-icons.zip
+
   launcher:
     needs: check
     runs-on: windows-2025
@@ -92,7 +127,7 @@ jobs:
           path: dist/OpenSmash.exe
 
   launcher-unix:
-    needs: check
+    needs: [check, icons]
     strategy:
       fail-fast: false
       matrix:
@@ -125,9 +160,15 @@ jobs:
           OPENSMASH_SIGNIN_PAGE: ${{ vars.OPENSMASH_SIGNIN_PAGE }}
           OPENSMASH_ACCOUNT_PAGE: ${{ vars.OPENSMASH_ACCOUNT_PAGE }}
         run: python tools/release/make_release.py service OpenSmash.Core/account_service.json
+      - uses: actions/download-artifact@v4
+        if: (vars.OPENSMASH_RELEASE_ICONS || 'on') != '0'
+        with:
+          name: release-icons
+          path: ${{ runner.temp }}/icons
       - name: Build the launcher (${{ matrix.rid }})
         run: |
-          python tools/publish_avalonia.py --rid ${{ matrix.rid }} --version ${{ needs.check.outputs.version }} --output-root "$RUNNER_TEMP/avalonia"
+          icons=(); [ -f "$RUNNER_TEMP/icons/opensmash-fighter-icons.zip" ] && icons=(--icons "$RUNNER_TEMP/icons/opensmash-fighter-icons.zip")
+          python tools/publish_avalonia.py --rid ${{ matrix.rid }} --version ${{ needs.check.outputs.version }} --output-root "$RUNNER_TEMP/avalonia" "${icons[@]}"
           mkdir -p dist
           cp "$RUNNER_TEMP/avalonia/${{ matrix.rid }}.tar.gz" "dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
@@ -136,7 +177,7 @@ jobs:
           path: dist/${{ matrix.asset }}
 
   draft:
-    needs: [check, runtime, launcher, launcher-unix]
+    needs: [check, runtime, icons, launcher, launcher-unix]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -146,14 +187,26 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: RecompLauncher's zip (stable releases)
+        # (RecompLauncher installs OpenSmash from OpenSmash-<tag>-Windows-x64.zip: the project and this OpenSmash.exe.
+        # A stable release without it is an update to OpenSmash.exe alone, which takes the project's files out of the
+        # players' folders - v0.5.1. The tag's commit is the one checked out: HEAD.)
+        run: |
+          case "${{ needs.check.outputs.version }}" in
+            *-*) echo "a pre-release: no RecompLauncher zip" ;;
+            *) icons=(); [ -f dist/opensmash-fighter-icons.zip ] && icons=(--icons dist/opensmash-fighter-icons.zip)
+               python3 tools/make_recomplauncher_zip.py --tag "${{ needs.check.outputs.tag }}" --rev HEAD --exe dist/OpenSmash.exe --out dist "${icons[@]}" ;;
+          esac
       - name: Manifest and audit
         run: |
           rm -f dist/*.sha256
           channel=stable; case "${{ needs.check.outputs.version }}" in *-*) channel=testing;; esac
           lobby=(); [ -n "${{ vars.OPENSMASH_LOBBY }}" ] && lobby=(--lobby "${{ vars.OPENSMASH_LOBBY }}")
+          # (0.6.0) what the game's update does, said at once by the launcher's start screen: tools/release/game_build.txt
+          gb=(); [ -f tools/release/game_build.txt ] && gb=(--game-build "$(head -1 tools/release/game_build.txt | tr -d '\r ')")
           python3 tools/release/make_release.py manifest dist --version "${{ needs.check.outputs.version }}" \
             --commit "$(git rev-parse HEAD)" --channel "$channel" "${lobby[@]}" \
-            --min-client-level "${{ vars.OPENSMASH_MIN_CLIENT_LEVEL || 1 }}"
+            --min-client-level "${{ vars.OPENSMASH_MIN_CLIENT_LEVEL || 2 }}" "${gb[@]}"
           echo "channel=$channel" >> "$GITHUB_ENV"
           # (the installers of 0.3.x take releases/latest/download/OpenSmash.exe with OpenSmash.exe.sha256 beside it)
           (cd dist && sha256sum OpenSmash.exe > OpenSmash.exe.sha256)

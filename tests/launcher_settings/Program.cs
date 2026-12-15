@@ -7,7 +7,7 @@ using System.Reflection;
 using System.Windows.Forms;
 using OpenSmash.Launcher;
 
-static class Tests
+static partial class Tests
 {
     static int count;
     static void Check(bool ok, string name) { if (!ok) throw new Exception("FAIL " + name); count++; Console.WriteLine("PASS " + name); }
@@ -47,6 +47,8 @@ static class Tests
         try
         {
             Lobby();
+            SetupReportChecks(Path.Combine(root, "setup reports"));   // (v0.5.5: SetupReportTests.cs)
+            SaveTabChecks(Path.Combine(root, "save tab"));   // (0.6.0: SaveTabTests.cs)
             OnlineRules(Path.Combine(root, "online"));
             FreshFolder(Path.Combine(root, "fresh"));
             GameChangesKept(Path.Combine(root, "game"));
@@ -54,10 +56,19 @@ static class Tests
             Profiles();
             Remap(Path.Combine(root, "remap"));
             Feed().GetAwaiter().GetResult();
+            NoticeChecks(Path.Combine(root, "notices"));   // (NoticeTests.cs: notices from the team)
+            NewsExportChecks(Path.Combine(root, "news-export"));   // (NoticeTests.cs: the posts written for the game)
             Presence(Path.Combine(root, "presence"));
             ShaderRebuild(Path.Combine(root, "shaders"));
             UpdateChannel().GetAwaiter().GetResult();
             GameRestart(Path.Combine(root, "restart"));
+            GameClose();
+            PresetStoreChecks(Path.Combine(root, "presets"));   // (PresetTests.cs: 0.6.0's launch presets, the file)
+            ArenaUi(Path.Combine(root, "arena"));   // (ArenaUiTests.cs: the RANKED panel and Settings > SSBU Arena; PresetTests.cs: the PLAY page's list)
+            GameFolderChecks(Path.Combine(root, "game folder"));   // (GameFolderTests.cs: the setup window's game folder)
+            DlcChecks(Path.Combine(root, "dlc"));   // (DlcTests.cs: Settings > DLC)
+            UpdateBuildLabelChecks();   // (UpdateBuildLabelTests.cs: the build after an update)
+            ForcedUpdateChecks();   // (ForcedUpdateTests.cs: 0.6.0's start screen)
             // (a real SDL3.dll, when one is given: it loads and lists the pads, none needed)
             string? sdl = Environment.GetEnvironmentVariable("LAUNCHER_TEST_SDL_DIR");
             if (!string.IsNullOrEmpty(sdl))
@@ -70,6 +81,9 @@ static class Tests
             }
             string? render = Environment.GetEnvironmentVariable("LAUNCHER_TEST_RENDER");
             if (!string.IsNullOrEmpty(render)) Render(Path.Combine(root, "render"), render);
+            if (!string.IsNullOrEmpty(render)) NoticeRender(Path.Combine(root, "render-notice"), render);
+            string? noticeFile = Environment.GetEnvironmentVariable("LAUNCHER_TEST_NOTICE");
+            if (!string.IsNullOrEmpty(render) && !string.IsNullOrEmpty(noticeFile)) NoticeRender(Path.Combine(root, "render-notice-file"), render, noticeFile);
             using (var missing = new SdlPadSource(Path.Combine(root, "nowhere"), root))
                 Check(missing.Problem != "" && missing.Pads().Count == 0, "no SDL3.dll: a reason, no pads");
             Console.WriteLine($"{count} checks passed");
@@ -137,6 +151,7 @@ static class Tests
             ("eos", "auto", "auto"), ("EOS", "auto", "auto"), ("eos mine", "private", pub + " mine"),   // (Epic Online Services, gone in 0.5.0: the official lobby)
             ("lan", "lan", "lan"), (pub, "auto", "auto"), (pub + " friends", "private", pub + " friends"),
             ("10.0.0.2:39420", "custom", "10.0.0.2:39420"), ("10.0.0.2:39420 abc", "custom", "10.0.0.2:39420 abc"),
+            ("host", "host", "host"), ("host ourroom", "host", "host ourroom"), ("5ZQ9P-RK1Y8", "custom", "5ZQ9P-RK1Y8"),
         };
         foreach (var c in cases)
         {
@@ -487,6 +502,18 @@ static class Tests
     // after the first has ended: its lines go on into play.log, and the game's end (GameFolder.Ended, where the launcher
     // sends a crash report) is the restarted game's. (proc's Exited came with the first's: the report was looked for, and
     // play.log read, at "[settings] starting the game again".) A made-up game: cmd scripts, the second started by the first.
+    // (v0.5.5) The launcher closing the game (GameFolder.Close): WM_CLOSE to its window first, Kill when it has none or
+    // does not end in time; one already ended is left alone.
+    static void GameClose()
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("ping.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+        foreach (string a in new[] { "-n", "30", "127.0.0.1" }) psi.ArgumentList.Add(a);
+        using var p = System.Diagnostics.Process.Start(psi)!;
+        var t = System.Diagnostics.Stopwatch.StartNew();
+        Check(!GameFolder.Close(p, 5000) && p.WaitForExit(5000) && t.ElapsedMilliseconds < 4000, "close: a game without a window is ended at once (" + t.ElapsedMilliseconds + " ms)");
+        Check(GameFolder.Close(p), "close: one already ended is left alone");
+    }
+
     static void GameRestart(string dir)
     {
         Directory.CreateDirectory(dir);
@@ -506,6 +533,17 @@ static class Tests
         string text = File.ReadAllText(log);
         Check(text.Contains("starting the game again") && text.Contains("started again") && text.Contains("*** host exception (made up)"),
             "restart: the restarted game's lines are in the log at its end: " + text);
+        Check(ended.Result == 0, "restart: the exit code known is the first process's, 0: " + ended.Result);
+        // (v0.5.5) the exit code of a game that ended abnormally, for a report made from it (OpenSmash.Core ExitCodeReport)
+        var crashed = new System.Diagnostics.ProcessStartInfo("cmd.exe")
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+        };
+        foreach (string a in new[] { "/d", "/c", "echo [rb] a made-up last line& exit -1073740791" }) crashed.ArgumentList.Add(a);
+        using var gone = GameFolder.StartLogged(crashed, Path.Combine(dir, "crashed.log"));
+        var code = GameFolder.Ended(gone!);
+        Check(code.Wait(15000) && code.Result == unchecked((int)0xC0000409) && OpenSmash.Core.ExitCodeReport.Abnormal(code.Result!.Value, true),
+            "exit code: a fast fail's 0xC0000409 reaches the crash report: " + (code.IsCompleted ? code.Result : null));
     }
 
     // The update check's release channel and the verdict after an update (Discord "Can't update", 2026-11-18): GitHub not
@@ -534,6 +572,13 @@ static class Tests
         Check(ProjectSetup.ReleaseTagFromPath("/O/R/releases/tag/v1.0%2Bx") == "v1.0+x" && ProjectSetup.ReleaseTagFromPath("/O/R/releases") == null,
             "the tag of a releases/tag/ address");
 
+        Check(LauncherForm.SettingRowIndex("set:12") == 12 && LauncherForm.SettingRowIndex("set:3:dd") == 3,
+            "right click: a setting's row and its value box give the setting");
+        Check(LauncherForm.SettingRowIndex("set:3:opt:1") == -1 && LauncherForm.SettingRowIndex("set:") == -1
+            && LauncherForm.SettingRowIndex("set:x:dd") == -1 && LauncherForm.SettingRowIndex("tab:2") == -1
+            && LauncherForm.SettingRowIndex("") == -1 && LauncherForm.SettingRowIndex(null) == -1
+            && LauncherForm.SettingRowIndex("set:-1") == -1,
+            "right click: a list's option, another id or nothing is not a setting (no exception)");
         Check(LauncherForm.UpdateRefFor(new ProjectSetup.LatestRelease("v0.4.1", false, ""), out string name) == "v0.4.1" && name == "v0.4.1", "a tag is compared with");
         Check(LauncherForm.UpdateRefFor(new ProjectSetup.LatestRelease(null, true, ""), out name) == "main" && name == "main", "no release: main");
         bool threw = false;
@@ -550,6 +595,15 @@ static class Tests
         Check(LauncherForm.AfterUpdateVerdict("error", true, "Updated.", sha) == LauncherForm.UpdateVerdict.Unverified, "GitHub not answering, no proof: not known, not a failure");
         Check(LauncherForm.AfterUpdateVerdict("error", true, output, other) == LauncherForm.UpdateVerdict.Unverified, "proof of another commit, GitHub not answering: not known");
         Check(LauncherForm.AfterUpdateVerdict("available", false, "Updated.", sha) == LauncherForm.UpdateVerdict.NotFinished, "GitHub says there is still a newer one: did not finish");
+        // (#599, #639) the copy at the release's commit already, its game build pending, an older installer's "Nothing to update."
+        Check(LauncherForm.AfterUpdateVerdict("available", false, "at the release already\r\nNothing to update.", sha, sha) == LauncherForm.UpdateVerdict.Done,
+              "the copy is the release's commit: done, the rebuild comes next");
+        Check(LauncherForm.AfterUpdateVerdict("available", false, "Nothing to update.", sha, other) == LauncherForm.UpdateVerdict.NotFinished,
+              "the copy is not the release's commit: did not finish");
+        Environment.SetEnvironmentVariable("SSBU_UPDATE_SAY_CURRENT", "0");
+        Check(LauncherForm.AfterUpdateVerdict("available", false, "Nothing to update.", sha, sha) == LauncherForm.UpdateVerdict.NotFinished,
+              "SSBU_UPDATE_SAY_CURRENT=0: as v0.5.4");
+        Environment.SetEnvironmentVariable("SSBU_UPDATE_SAY_CURRENT", null);
     }
 
     static async Task Feed()
@@ -576,10 +630,12 @@ static class Tests
         var serve = new Serve(); serve.Pages["/status.json"] = status; serve.Pages["/leaderboard.json"] = board;
         var up = await CommunityFeed.Fetch(new HttpClient(serve), CancellationToken.None);
         Check(up.Status?.Online == 5 && up.Board == board, "lobby up: both pages");
-        Check(CommunityFeed.Every == TimeSpan.FromSeconds(60), "asked again every 60 s");
+        Check(CommunityFeed.Every == TimeSpan.FromSeconds(60), "the lobby's own pages asked again every 60 s (the Avalonia launcher's)");
+        Check((TimeSpan)typeof(LauncherForm).GetField("LobbyEvery", Any)!.GetValue(null)! == TimeSpan.FromMinutes(5), "Windows: the lobby's own pages asked again every 5 minutes");
+        Check(OpenSmash.Core.CommunityPoll.Parse(null) == TimeSpan.FromMinutes(5), "the accounts service asked again every 5 minutes");
     }
 
-    // (by hand: LAUNCHER_TEST_RENDER=<folder> draws the home page's column and the remap page off screen into PNGs)
+    // (by hand: LAUNCHER_TEST_RENDER=<folder> draws the PROFILE page's column - the home page's before 0.6.0 - and the remap page off screen into PNGs)
     static void Render(string repo, string outDir)
     {
         Directory.CreateDirectory(repo);
@@ -607,12 +663,13 @@ static class Tests
             using var bmp = new System.Drawing.Bitmap(1280, 720); form.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, 1280, 720));
             bmp.Save(Path.Combine(outDir, name));
         }
-        // (the server region: Auto with a pick kept, as after a start; the home page says whose numbers these are)
+        // (the server region: Auto with a pick kept, as after a start; the PROFILE page says whose numbers these are)
         Directory.CreateDirectory(Path.Combine(repo, "config"));
         File.WriteAllText(Path.Combine(repo, "config", "server_region_auto.txt"), "eu 24 1700000000\n");
         File.WriteAllText(Path.Combine(repo, "online_server.txt"), "auto\n");
         type.GetMethod("RegionView", flags)!.Invoke(form, null);
-        Shot("home.png", "home");
+        Set("_view", "competitive");
+        Shot("profile.png", "competitive");
         type.GetMethod("ReadSettings", flags)!.Invoke(form, null);
         Set("_view", "settings");
         Set("_settingsTab", Array.FindIndex((Array.ConvertAll((object[])type.GetField("_settingsTabs", flags)!.GetValue(form)!, t => (string)t.GetType().GetField("Name")!.GetValue(t)!)), n => n == "Online"));
@@ -633,6 +690,24 @@ static class Tests
         for (int i = 0; i < hits.Count; i++)
             for (int j = i + 1; j < hits.Count; j++)
                 Check(!hits[i].R.IntersectsWith(hits[j].R), $"Storage: {hits[i].Id} and {hits[j].Id} do not overlap");
+        // (Settings > DLC, LauncherForm.Dlc.cs: none yet, then a made-up list of 99 and the answer of an add)
+        Set("_settingsTab", Array.FindIndex((Array.ConvertAll((object[])type.GetField("_settingsTabs", flags)!.GetValue(form)!, t => (string)t.GetType().GetField("Name")!.GetValue(t)!)), n => n == "DLC"));
+        Shot("settings-dlc-none.png", "settings");
+        Directory.CreateDirectory(Path.Combine(repo, "dump", "modules"));
+        File.WriteAllLines(Path.Combine(repo, "dump", "modules", "aoc.cfg"), new[] { "# add-on content of 01006A800016E000" }
+            .Concat(Enumerable.Range(1, 99).Select(i => $"{i} {0x01006A800016F000L + i:X16} v0 needs application v15")));
+        Set("_dlcText", "Turned on 98 more DLC packages (99 found). Start the game again if it is open.");
+        Shot("settings-dlc.png", "settings");
+        var dlcHits = ((System.Collections.IList)type.GetField("_hits", flags)!.GetValue(form)!).Cast<object>().Select(h =>
+        {
+            var ht = h.GetType();
+            float F(string n) => (float)(ht.GetField(n)?.GetValue(h) ?? ht.GetProperty(n)!.GetValue(h)!);
+            return (Id: (string)(ht.GetField("Id")?.GetValue(h) ?? ht.GetProperty("Id")!.GetValue(h)!), R: new System.Drawing.RectangleF(F("X"), F("Y"), F("W"), F("H")));
+        }).Where(h => h.Id.StartsWith("dlc:")).ToList();
+        Check(dlcHits.Select(h => h.Id).OrderBy(i => i).SequenceEqual(new[] { "dlc:files", "dlc:folder", "dlc:refresh" }), "DLC: its three buttons drawn");
+        for (int i = 0; i < dlcHits.Count; i++)
+            for (int j = i + 1; j < dlcHits.Count; j++)
+                Check(!dlcHits[i].R.IntersectsWith(dlcHits[j].R), $"DLC: {dlcHits[i].Id} and {dlcHits[j].Id} do not overlap");
         form.Close();
     }
 

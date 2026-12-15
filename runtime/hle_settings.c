@@ -38,17 +38,29 @@ void settings_args(int argc, char **argv) {
 }
 
 int settings_online(void) {
-#ifdef _WIN32
     if (!args_seen) {   /* (asked before main read its arguments - hle_rb_core.c's constructor: rollback on by
                          * default online, net_rollback_default): --online as a word of the command line itself */
+#ifdef _WIN32
         const char *s = GetCommandLineA(), *p = s;
         while (s && (p = strstr(p, "--online")) != NULL) {
             if ((p == s || p[-1] == ' ' || p[-1] == '	' || p[-1] == '"') && (!p[8] || p[8] == ' ' || p[8] == '	' || p[8] == '"')) return 1;
             p += 8;
         }
+#elif defined(__linux__)
+        /* (Linux: the launcher runs the game through run.sh, which sets SSBU_NET_RELAY; a direct
+         * `ssbu ... --online` must see it here too, as the Windows build reads its command line) */
+        char buf[8192];
+        FILE *f = fopen("/proc/self/cmdline", "rb");
+        if (f) {
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            for (const char *p = buf; p < buf + n; p += strlen(p) + 1)
+                if (!strcmp(p, "--online")) return 1;
+        }
+#endif
         return 0;
     }
-#endif
     return online_files;
 }
 
@@ -312,7 +324,7 @@ int settings_line_write(const char *path, const char *line) {
 }
 
 /* ---- starting again --------------------------------------------------------------------- */
-static const char *const NET_VARS[] = {"SSBU_NET_RELAY", "SSBU_NET_ROOM", "SSBU_NET_NAME", "SSBU_NET_DIRECT"};
+static const char *const NET_VARS[] = {"SSBU_NET_RELAY", "SSBU_NET_ROOM", "SSBU_NET_NAME", "SSBU_NET_DIRECT", "SSBU_PRIVATE_PLAY"};
 
 #ifdef _WIN32
 void settings_restart(void) {
@@ -343,6 +355,7 @@ void settings_restart(void) {
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    { void perf_session_clean_exit(void); perf_session_clean_exit(); }   /* (a clean end: debug_perf_session.c) */
     ExitProcess(0);
 }
 #elif defined __APPLE__

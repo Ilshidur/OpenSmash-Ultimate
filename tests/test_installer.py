@@ -276,6 +276,172 @@ class InstallerDecisionTests(unittest.TestCase):
         self.assertIn('ERROR: The game compiler is not ready.', out)
         self.assertIn('STEPS: pc,python,compiler', out)
 
+    UPDATE_MOCKS = ("$global:steps = [Collections.Generic.List[string]]::new(); $global:n = 0; "
+                    "function Step-CheckPc { }; function Step-Python { }; function Step-Sdl3 { }; function Step-Codecs { }; "
+                    "function Get-UpdateBuildAnswers { @{ Game = 'D:\\Game'; Keys = 'D:\\Keys' } }; "
+                    "function Step-Build { $global:steps.Add('build') }; "
+                    "function Invoke-Python { param($Arguments) $global:steps.Add('python:' + (Split-Path -Leaf $Arguments[0]) + ' ' + $Arguments[1]); 0 }; "
+                    "function Test-Compiler { $global:n++; $global:steps.Add('check'); "
+                    "@{ Ok = ($global:n -gt $global:fails); Output = 'ERROR: No compiler (clang-cl.exe) was found.' } }; ")
+    UPDATE_RUN = ("try { Invoke-UpdateGameBuild } catch { 'ERROR: ' + $_.Exception.Message }; "
+                  "'STEPS: ' + ($global:steps -join ',')")
+
+    def update_with(self, fails, msvc_record=True, env=''):
+        with tempfile.TemporaryDirectory() as tmp:
+            if msvc_record:
+                os.makedirs(os.path.join(tmp, 'deps', 'msvc'))
+                Path(tmp, 'deps', 'msvc', 'windowsmash.json').write_text('{}')
+            return ps_text(f"$Root = '{tmp}'; $global:fails = {fails}; {env}" + self.UPDATE_MOCKS + self.UPDATE_RUN)
+
+    def test_update_puts_the_portable_compiler_back_then_builds(self):
+        # (#639, #651: clang-cl.exe gone from deps\llvm after a good install; deps\msvc's record says the license was
+        # accepted, so msvc_deps.py install asks nothing and the update goes on)
+        out = self.update_with(1)
+        self.assertIn('STEPS: check,python:msvc_deps.py install,check,build', out)
+        self.assertNotIn('ERROR: The game compiler', out)
+
+    def test_update_still_stops_when_the_repair_does_not_help(self):
+        out = self.update_with(2)
+        self.assertIn('ERROR: The game compiler is not ready.', out)
+        self.assertIn('antivirus', out)
+        self.assertIn('STEPS: check,python:msvc_deps.py install,check', out)
+        self.assertNotIn(',build', out)
+
+    def test_update_repairs_nothing_without_the_portable_compiler_or_when_off(self):
+        for out in (self.update_with(1, msvc_record=False),
+                    self.update_with(1, env="$env:SSBU_UPDATE_COMPILER_REPAIR = '0'; "),
+                    self.update_with(1, env="$env:SSBU_CLANG = 'C:\\x\\clang-cl.exe'; ")):
+            self.assertIn('ERROR: The game compiler is not ready.', out)
+            self.assertIn('STEPS: check', out)
+            self.assertNotIn('msvc_deps', out.split('STEPS: ')[-1])
+
+    def test_update_repairs_without_deps_msvc_record(self):
+        # (F2B74FAB: deps\msvc's record gone too; deps\llvm's record, a deps folder, or install.log's line shows the terms
+        # were accepted here: msvc_deps.py install --accept-license, and the missing files are named)
+        for name, make in (('llvm record', lambda t: (os.makedirs(os.path.join(t, 'deps', 'llvm')),
+                                                       Path(t, 'deps', 'llvm', 'windowsmash.json').write_text('{}'))),
+                           ('msvc folder', lambda t: os.makedirs(os.path.join(t, 'deps', 'msvc'))),
+                           ('install.log', lambda t: Path(t, 'install.log').write_text(
+                               'Done in 80 s: 551 MB in deps\\llvm and deps\\msvc (downloads: 570 MB).\n'))):
+            with tempfile.TemporaryDirectory() as tmp:
+                make(tmp)
+                mocks = self.UPDATE_MOCKS.replace("$Arguments[1]); 0 }", "($Arguments[1..($Arguments.Count - 1)] -join ' ')); 0 }")
+                out = ps_text(f"$Root = '{tmp}'; $global:fails = 1; " + mocks + self.UPDATE_RUN)
+            self.assertIn('STEPS: check,python:msvc_deps.py install --accept-license,check,build', out, name)
+            self.assertIn('missing: ', out, name)
+            self.assertIn('deps\\llvm\\bin\\clang-cl.exe', out, name)
+
+    def test_update_of_a_release_only_warns_when_the_compiler_check_fails(self):
+        # (F2B74FAB, 0.5.9: the check's link failed in a folder with a non-ASCII letter, on PCs where the same compiler
+        # had built the game. A release's update - prebuilt runtime, game library kept - goes on with a warning and tells
+        # build_game.py to do the same; SSBU_UPDATE_COMPILER_CHECK=strict, no game built here, or no release: stops.)
+        def run(env, built=('ssbu.exe', 'ssbu_game.dll')):
+            with tempfile.TemporaryDirectory() as tmp:
+                os.makedirs(os.path.join(tmp, 'build'))
+                for name in built:
+                    Path(tmp, 'build', name).write_text('x')
+                return ps_text(f"$Root = '{tmp}'; $global:fails = 9; $env:SSBU_COMPILER_CHECK_SOFT = ''; {env}"
+                               + self.UPDATE_MOCKS.replace("function Step-Build { $global:steps.Add('build') }",
+                                                           "function Step-Build { $global:steps.Add('build:soft=' + $env:SSBU_COMPILER_CHECK_SOFT) }")
+                               + self.UPDATE_RUN)
+        release = "$env:OPENSMASH_RELEASE_TAG = 'v0.5.10'; "
+        out = run(release)
+        self.assertNotIn('ERROR: The game compiler', out)
+        self.assertIn('did not pass the check', out)
+        self.assertIn('No compiler (clang-cl.exe) was found', out)
+        self.assertIn('STEPS: check,build:soft=1', out)
+        for out in (run(release + "$env:SSBU_UPDATE_COMPILER_CHECK = 'strict'; "),
+                    run(release, built=('ssbu.exe',)),
+                    run(release + "$env:SSBU_PREBUILT_RUNTIME = '0'; "),
+                    run("$env:OPENSMASH_RELEASE_TAG = ''; ")):
+            self.assertIn('ERROR: The game compiler is not ready.', out)
+            self.assertNotIn(',build', out)
+
+    def test_update_zip_unpacked_short_and_retried(self):
+        # (S5: GitHub's 59-character top folder is named s; S6: a write in use is tried again)
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            z = os.path.join(tmp, 'a.zip')
+            with zipfile.ZipFile(z, 'w') as f:
+                f.writestr('OpenSmash-Ultimate-' + 'a' * 40 + '/', '')
+                f.writestr('OpenSmash-Ultimate-' + 'a' * 40 + '/tools/recomp.py', 'x')
+                f.writestr('OpenSmash-Ultimate-' + 'a' * 40 + '/third_party/vulkan-headers/include/v.h', 'y')
+            out = ps_text(f"$o = Expand-ZipShort '{z}' '{tmp}\\x'; $o; "
+                          "$global:n = 0; Invoke-WithRetry { $global:n++; if ($global:n -lt 3) { throw 'in use' }; 'TRIES ' + $global:n } -PauseMs 10; "
+                          "try { Invoke-WithRetry { throw 'still in use' } -Tries 2 -PauseMs 10 } catch { 'GAVE UP ' + $_.Exception.Message }")
+            self.assertTrue(Path(tmp, 'x', 's', 'tools', 'recomp.py').is_file(), out)
+            self.assertTrue(Path(tmp, 'x', 's', 'third_party', 'vulkan-headers', 'include', 'v.h').is_file())
+            self.assertEqual([p.name for p in Path(tmp, 'x').iterdir()], ['s'])
+        self.assertIn('TRIES 3', out)
+        self.assertIn('GAVE UP still in use', out)
+        installer = SCRIPT.read_text(encoding='utf-8')
+        self.assertIn("[IO.File]::Open($lockFile, 'OpenOrCreate', 'ReadWrite', 'None')", installer)
+
+    def test_update_zip_leaves_tests_out(self):
+        # (0.5.9: an antivirus quarantining tests\desktop\NativeWindowChecks.cs stopped the update) tests/ is not
+        # unpacked, and the old version's tests/ files are not removed either; SSBU_UPDATE_TESTS=1: as before
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            z = os.path.join(tmp, 'a.zip')
+            top = 'OpenSmash-Ultimate-' + 'a' * 40 + '/'
+            with zipfile.ZipFile(z, 'w') as f:
+                f.writestr(top + 'tools/recomp.py', 'x')
+                f.writestr(top + 'tests/desktop/NativeWindowChecks.cs', 'y')
+                f.writestr(top + 'tests_not/keep.txt', 'z')
+            ps_text(f"[void](Expand-ZipShort '{z}' '{tmp}\\x' -Skip @('tests/')); [void](Expand-ZipShort '{z}' '{tmp}\\y')")
+            self.assertTrue(Path(tmp, 'x', 's', 'tools', 'recomp.py').is_file())
+            self.assertTrue(Path(tmp, 'x', 's', 'tests_not', 'keep.txt').is_file())
+            self.assertFalse(Path(tmp, 'x', 's', 'tests').exists())
+            self.assertTrue(Path(tmp, 'y', 's', 'tests', 'desktop', 'NativeWindowChecks.cs').is_file())
+        installer = SCRIPT.read_text(encoding='utf-8')
+        body = installer[installer.index('function Update-FromZipLocked'):]
+        body = body[:body.index('$removed = Get-RemovedPaths')]
+        self.assertIn("$skip = @('tests/')", body)
+        self.assertIn("if ($env:SSBU_UPDATE_TESTS -eq '1') { $skip = @() }", body)
+        self.assertIn('Expand-ZipShort $zip $extract -Skip $skip', body)
+        self.assertIn('$p.StartsWith($_, [StringComparison]::OrdinalIgnoreCase)', body)
+
+    def test_update_uses_a_fresh_folder_when_the_old_one_is_stuck(self):
+        # (0.6.1: Defender blocked deps\update\x\s\ssbu-recomp\scripts\bootstrap.ps1 left by an earlier update, and
+        # removing deps\update stopped every update) a stuck deps\update: deps\update-1, and the update goes on
+        with tempfile.TemporaryDirectory() as tmp:
+            stuck = Path(tmp, 'deps', 'update', 'x', 's', 'scripts')
+            stuck.mkdir(parents=True)
+            Path(stuck, 'bootstrap.ps1').write_text('x')
+            Path(tmp, 'deps', 'update-3').mkdir()
+            Path(tmp, 'deps', 'update-3', 'old.txt').write_text('x')
+            held = str(Path(stuck, 'bootstrap.ps1'))
+            out = ps_text(f"$Root = '{tmp}'; function Write-Warn {{ param($m) Write-Host \"WARN $m\" }}; "
+                          f"$h = [IO.File]::Open('{held}', 'Open', 'Read', 'None'); "
+                          "try { 'WORK ' + (Get-UpdateWorkFolder) } finally { $h.Dispose() }")
+            self.assertIn('WORK ' + str(Path(tmp, 'deps', 'update-1')), out)
+            self.assertIn('this update uses deps\\update-1', out)
+            self.assertFalse(Path(tmp, 'deps', 'update-3').exists(), "an earlier update's fresh folder is removed")
+            self.assertTrue(Path(tmp, 'deps', 'update-1').is_dir())
+            # nothing in the way: deps\update, emptied, as before
+            out = ps_text(f"$Root = '{tmp}'; 'WORK ' + (Get-UpdateWorkFolder)")
+            self.assertIn('WORK ' + str(Path(tmp, 'deps', 'update')), out)
+            self.assertEqual(list(Path(tmp, 'deps', 'update').iterdir()), [])
+            self.assertFalse(Path(tmp, 'deps', 'update-1').exists())
+
+    def test_missing_source_files_fetched_again_at_the_release(self):
+        # (16d7fa98, 7f801025: recomp.h gone after the update; at the release already, its files are fetched again)
+        with tempfile.TemporaryDirectory() as tmp:
+            for f in ('runtime/gpu_shader_cache.h', 'tools/recomp.py', 'tools/build_game.py', 'tools/cc.py'):
+                os.makedirs(os.path.dirname(os.path.join(tmp, f)), exist_ok=True)
+                Path(tmp, f).write_text('x')
+            Path(tmp, 'tools', 'source_version.txt').write_text('a' * 40 + ' 2026-12-04\n')
+            out = ps_text(f"$Root = '{tmp}'; $NoUpdate = $false; $DryRun = $false; $env:OPENSMASH_UPDATE_COMMIT = '{'a' * 40}'; "
+                          "function Update-FromZip { param($Old, $New, $NewDate) 'REFETCH ' + $Old.Substring(0, 3) + ' ' + $New.Substring(0, 3); $true }; "
+                          "Step-Update")
+            self.assertIn('runtime\\recomp.h is missing', out)
+            self.assertIn('REFETCH aaa aaa', out)
+            Path(tmp, 'runtime', 'recomp.h').write_text('x')
+            out = ps_text(f"$Root = '{tmp}'; $NoUpdate = $false; $DryRun = $false; $env:OPENSMASH_UPDATE_COMMIT = '{'a' * 40}'; "
+                          "function Update-FromZip { 'REFETCH' }; Step-Update")
+            self.assertIn('at the release already', out)
+            self.assertNotIn('REFETCH', out)
+
     def test_update_game_build_skips_current_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, 'build'))
@@ -689,6 +855,25 @@ class InstallerDecisionTests(unittest.TestCase):
             self.assertIn('result=False', out)
             self.assertIn('__OPENSMASH_SOURCE__ ' + local, out)
 
+    def test_update_at_the_release_already_says_so(self):
+        # (#599, #639) the launcher's update with the sources at the release already (its game build still pending):
+        # the proof line, so the launcher calls the update finished and goes on to the rebuild
+        with tempfile.TemporaryDirectory() as root:
+            local = 'b' * 40
+            Path(root, 'tools').mkdir()
+            Path(root, 'tools', 'source_version.txt').write_text(f'{local} 2026-11-27')
+            for f in ('runtime/recomp.h', 'runtime/gpu_shader_cache.h', 'tools/recomp.py', 'tools/build_game.py', 'tools/cc.py'):
+                os.makedirs(os.path.join(root, os.path.dirname(f)), exist_ok=True)
+                Path(root, f).write_text('x')   # (a complete copy: nothing missing to fetch again)
+            base = (f"$env:OPENSMASH_UPDATE_COMMIT = '{local}'; $Root = '{root}'; "
+                    "function Update-FromZip { 'ZIP' }; function Invoke-Api { 'API' }; ")
+            out = ps_text(base + "'result=' + (Step-Update)")
+            self.assertIn('at the release already', out)
+            self.assertIn('__OPENSMASH_SOURCE__ ' + local, out)
+            self.assertIn('result=False', out)
+            out = ps_text(base + "$env:SSBU_UPDATE_SAY_CURRENT = '0'; 'result=' + (Step-Update)")
+            self.assertNotIn('__OPENSMASH_SOURCE__', out)
+
     def test_launcher_only_fallback(self):
         # -LauncherOnly (a launcher rebuild that failed): the release's OpenSmash.exe, whatever OPENSMASH_LAUNCHER_REBUILDS
         # says; $Script:LauncherIsRelease tells the helper whether OpenSmash.exe is the release's afterwards.
@@ -784,6 +969,20 @@ class InstallerDecisionTests(unittest.TestCase):
         self.assertEqual(got['a'], ['-DryRun', '-Game', 'D:\\My Dump', '-Jobs', '4', '-NoUpdate'])
         self.assertEqual(got['b'], ['-NoUpdate'])
         self.assertEqual(got['c'], ['-NoUpdate'])
+
+    def test_restart_arguments_with_keys(self):
+        # (0F9CE095: the launcher's Setup passes -Keys; $Bound.Keys was that folder, and the updated installer got
+        # "-D:\...\Keys", bound to -DryRun. Also as $PSBoundParameters is: a Dictionary, not a hashtable)
+        bound = ("$d = New-Object 'System.Collections.Generic.Dictionary[string,object]'; "
+                 "$d['NoWizard'] = [switch]$true; $d['Game'] = 'D:\\Games\\CON games\\Smash'; "
+                 "$d['Keys'] = 'D:\\Games\\CON games\\Keys'; $d['Jobs'] = 14; ")
+        got = ps(bound + "@{ a = (Get-RestartArguments $d); "
+                 "b = (Get-RestartArguments @{ Keys = 'K:\\x'; Shaders = [switch]$true }) }")
+        self.assertEqual(got['a'], ['-Game', 'D:\\Games\\CON games\\Smash', '-Jobs', '14', '-Keys', 'D:\\Games\\CON games\\Keys',
+                                    '-NoWizard', '-NoUpdate'])
+        self.assertEqual(got['b'], ['-Keys', 'K:\\x', '-Shaders', '-NoUpdate'])
+        old = ps("$env:SSBU_RESTART_ARGS_FIX = '0'; " + bound + "@{ a = (Get-RestartArguments $d) }")
+        self.assertNotIn('-Keys', old['a'])   # (the switch: the bug as it was)
 
     def test_compiler_step_without_clang(self):
         # (the first run on a PC without the compiler: no Visual Studio, one edition, two editions, no winget;
@@ -882,6 +1081,27 @@ class InstallerDecisionTests(unittest.TestCase):
         self.assertEqual([got['v1'], got['v2'], got['v3'], got['v4'], got['v5']], [True, True, False, False, False])
         self.assertEqual(got['d1'], 35)
         self.assertEqual(got['d2'], 0)
+
+    def test_update_disk_need(self):
+        # (0.5.7: the update's build asked the setup's 60 GB less dump\ and build\ even with the game set up already)
+        with tempfile.TemporaryDirectory() as top:
+            dump = Path(top) / 'dump'
+            (dump / 'exefs').mkdir(parents=True)
+            (dump / 'modules').mkdir()
+            for f in ('exefs/main', 'exefs/main.npdm', 'exefs/rtld', 'exefs/sdk', 'exefs/subsdk0', 'modules/romfs.cfg'):
+                (dump / f).write_bytes(b'')
+            before = ps(f"Test-GamePrepared '{top}'")
+            (dump / 'modules' / 'aoc.none').write_bytes(b'')
+            after = ps(f"Test-GamePrepared '{top}'")
+        self.assertEqual((before, after), (False, True))
+        got = ps("@{ trimmed = (Get-UpdateDiskNeedGb 45 0.2 22 $true); full = (Get-UpdateDiskNeedGb 60 17 30 $true); "
+                 "setup = (Get-UpdateDiskNeedGb 60 2 22 $false); fresh = (Get-UpdateDiskNeedGb 60 0 0 $true) }")
+        self.assertEqual(got['trimmed'], 13)   # (data read in place, generated C removed: the build folder back to 35 GB)
+        self.assertEqual(got['full'], 5)       # (never more than the setup's figure, 60 - 17 - 30 = 13)
+        self.assertEqual(got['setup'], 36)     # (not set up yet: as before)
+        self.assertEqual(got['fresh'], 35)
+        installer = SCRIPT.read_text(encoding='utf-8')
+        self.assertIn('$need = Get-UpdateDiskNeedGb $NeedDiskGb $held.dump $held.build (Test-GamePrepared $Root)', installer)
 
     def test_venv_base(self):
         # deps\venv is made from 3.10 up to $PythonMinor (the tested one), never the Microsoft Store's Python

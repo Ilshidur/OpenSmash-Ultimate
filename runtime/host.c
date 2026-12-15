@@ -191,15 +191,21 @@ static void report_open(const char *kind, char *path, size_t n) {
 #endif
 }
 
-/* The report's last line (where it is), and closed. */
+const char *rt_build_commit(void);   /* hle_build_commit.c: the commit the build wrote into this program, or NULL */
+void rt_build_commit_boot(void);
+
+/* The report's last lines (the build's commit, where it is), and closed. */
 static void report_close(const char *path) {
+    const char *commit = rt_build_commit();
 #ifdef _WIN32
     if (report_file == INVALID_HANDLE_VALUE) return;
+    if (commit) out("build commit: %s\n", commit);
     out("report: %s\n", path);
     CloseHandle(report_file);
     report_file = INVALID_HANDLE_VALUE;
 #else
     if (report_fd < 0) return;
+    if (commit) out("build commit: %s\n", commit);
     out("report: %s\n", path);
     close(report_fd);
     report_fd = -1;
@@ -302,6 +308,61 @@ static void print_frames(void **frames, int n, int from_pc) {
         }
         out("  %s\n", rt_describe(guest, name, sizeof name));
         shown++;
+    }
+}
+
+#include "crash_blame.h"   /* (plugin_module: SSBU_CRASH_BLAME, below) */
+u64 rt_module_named(const char *name, u64 *image_size, u64 *text_size);
+static const char *loaded_copy(const char *plugin) {   /* (known_crash: the plugin, or a copy of it - plugin_, plugin__ ...) */
+    static char name[80];
+    for (int k = 0; k <= 4; k++) {
+        snprintf(name, sizeof name, "%s%.*s", plugin, k, "____");
+        if (rt_module_named(name, NULL, NULL)) return name;
+    }
+    return NULL;
+}
+
+/* After the crash report's first line: the plugin its innermost guest frames are in, when one of the first two is a
+ * plugin's - " - in plugin X (X+0x...)" when the fault is in its code, " - in code called from plugin X (...)" when it
+ * called the code that faulted (the game's or the runtime's). Field reports of 0.5.1-0.5.3 had a mod's plugin there
+ * (its own code, or the game's called from it with what it passed) in about one crash in five; the launcher reads it
+ * (OpenSmash.Core CrashBlame.cs) and suggests turning that mod off. Only the innermost two: a plugin deeper down is
+ * on almost every stack of a modded game (Smashline runs the fighters' scripts) and says nothing.
+ * Before those, a known crash (crash_blame.h known_crash, SSBU_CRASH_BLAME_KNOWN=0: not looked for): a null read in the
+ * game's code seen only with one plugin loaded (the CSK Collection's, 0.5.4's most common crash) ends the line
+ * " - with plugin X (a known crash with it loaded: main+0x...)". near_null: the fault is a read below 0x1000. */
+static void crash_blame(void **frames, int n, int from_pc, int near_null) {
+    const char *e = getenv("SSBU_CRASH_BLAME");
+    if (e && e[0] == '0') return;
+    char name[96];
+    const char *k = getenv("SSBU_CRASH_BLAME_KNOWN");
+    if (near_null && !(k && k[0] == '0')) {
+        char described[KNOWN_DEPTH][96];
+        const char *list[KNOWN_DEPTH];
+        int nd = 0;
+        for (int i = 0; i < n && nd < KNOWN_DEPTH; i++) {
+            u64 guest = guest_of_frame((u64)frames[i], i == 0 && from_pc);
+            if (guest) list[nd] = rt_describe(guest, described[nd], sizeof described[nd]), nd++;
+        }
+        const char *module = NULL, *frame = NULL;
+        if (known_crash(list, nd, 1, loaded_copy, &module, &frame)) {
+            out(" - with plugin %s (a known crash with it loaded: %s)", module, frame);
+            return;
+        }
+    }
+    for (int i = 0, seen = 0; i < n && seen < 2; i++) {
+        u64 guest = guest_of_frame((u64)frames[i], i == 0 && from_pc);
+        if (!guest) continue;
+        const char *d = rt_describe(guest, name, sizeof name), *plus = strchr(d, '+');
+        if (plus && plugin_module(d, (size_t)(plus - d))) {
+            out(" - %s plugin %.*s (%s)", i == 0 && from_pc ? "in" : "in code called from", (int)(plus - d), d, d);
+            {   /* (hle_skyline.c, SSBU_PLUGIN_VERSION_WARN: one of its function hooks was at a 13.0.4 address) */
+                int skyline_plugin_built_for_1304(const char *name, size_t n);
+                if (skyline_plugin_built_for_1304(d, (size_t)(plus - d))) out(", built for game 13.0.4");
+            }
+            return;
+        }
+        seen++;
     }
 }
 
@@ -967,6 +1028,19 @@ static void pane_place(Cpu *c) {
      * with two fighters), stays in the 16:9 view, the side areas open. Moved by the side rules they left a gap in the
      * middle; widened, they stretched (owner, 2026-11-15: open ends until there is a better idea) */
     int vs_bg = parent && !strncmp(name, "set_panel_bg_", 13);
+    /* (menus a cursor walks: Training's pause menu - menu_L, its settings list and menu_L_staying's Exit (btn_finish,
+     * hit_finish) - and the top bar's buttons, anim_T_00's button set_btn1_00.., and the online waiting room's
+     * option_menu (its Leave: moved 960 px to the picture's edge, it could not be picked, owner 2026-11-28).
+     * The side rules took the ones reaching the left edge (Exit, three of the five top buttons) to the picture's edge
+     * and left the rest: the game picks the next item by where it is, so up from the list found nothing and Exit
+     * could not be reached on any shape but 16:9 (owner, 2026-11-28). Their panes are not put against the
+     * picture's edges; parked a screen away (the pause menu while the fight runs) they are parked a picture away, below) */
+    int menu = 0;
+    for (u64 q = parent; q && !menu; q = *P(u64, q + 0x18)) {
+        const char *qn = P(char, q + 0xb0);
+        menu = !strcmp(qn, "menu_L") || !strcmp(qn, "anim_T_00") || !strcmp(qn, "option_menu");
+    }
+    if (!strcmp(name, "menu_L") || !strcmp(name, "anim_T_00") || !strcmp(name, "option_menu")) menu = 1;
     if (timeup && on && g > 1.001f) {
         x = P(float, pane + 0x30);
         x0 = *x;
@@ -991,7 +1065,10 @@ static void pane_place(Cpu *c) {
             if (!pane_extent(pane, &l, &r, 0)) l = r = 0;   /* (nothing visible under it: left where it is) */
             int right = r >= 960 - 120, left = l <= -960 + 120;
             if (l >= 960 || r <= -960) *x = x0 * g;                        /* (parked off the screen: off the picture) */
-            else if (right != left) *x = x0 + (right ? 1 : -1) * 960 * (g - 1);   /* (against one edge: against the picture's) */
+            /* (a menu's panes: not against the picture's edge - its cursor walks them by place. Put away, the menu is parked a
+             * screen away by its screen-sized root (Training's pause menu while the fight runs), which the screen rule above
+             * parks a picture away: left at a screen, the panel stood in the side area beside the fight, owner 2026-11-28) */
+            else if (right != left && !menu) *x = x0 + (right ? 1 : -1) * 960 * (g - 1);   /* (against one edge: against the picture's) */
         }
     }
     static int moved_log = -1;   /* SSBU_DEBUG_PANES_MOVED=1 (HUD research): each pane name the side, arrow or TIME! rules move, once, with its parents */
@@ -1134,15 +1211,36 @@ static struct { HANDLE go; EXCEPTION_POINTERS *e; DWORD tid; } fault;
 int kernel_fault_report(void (*line)(const char *), u64 g);    /* (kernel.c) */
 void kernel_thread_states(void (*line)(const char *text));     /* (kernel.c) */
 int profile_dump_threads(void (*line)(const char *text));      /* (debug_profile.c) */
+
+#define CRASH_OUT out
+#include "crash_address.h"   /* (crash_unknown_address: an address no loaded module holds, under "host pc") */
+static int unknown_address_on(void) {   /* SSBU_CRASH_UNLOADED=0: not, as before */
+    const char *v = getenv("SSBU_CRASH_UNLOADED");
+    return !(v && v[0] == '0');
+}
+
 static _Noreturn void crash_report(EXCEPTION_POINTERS *e, DWORD tid) {
     DWORD code = e->ExceptionRecord->ExceptionCode;
     char name[96], report[MAX_PATH];
     fflush(stdout);
     report_open("crash", report, sizeof report);
+    /* (the guest frames, now: the first line names a plugin among them, crash_blame. Taken under a guard - a stack
+     * too broken to walk leaves them out, and the report goes on) */
+    void *frames[62];
+    volatile int nframes = 0;
+    rt_probing = 1;
+    __try {
+        nframes = unwind(*e->ContextRecord, frames, 62);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nframes = 0;
+    }
+    rt_probing = 0;
     out("\n*** host exception %#lx%s during %s", code, code == EXCEPTION_STACK_OVERFLOW ? " (stack overflow)" : "", phase);
     if (code == EXCEPTION_ACCESS_VIOLATION)
         out(": %s address %s", e->ExceptionRecord->ExceptionInformation[0] == 8 ? "executing" : e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
             rt_describe(e->ExceptionRecord->ExceptionInformation[1], name, sizeof name));
+    crash_blame(frames, nframes, 1, code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->ExceptionInformation[0] == 0 &&
+                                        e->ExceptionRecord->ExceptionInformation[1] < 0x1000);
     out("\n");
     if (rt_romfs_warning[0]) out("%s\n", rt_romfs_warning);   /* (hle_fs.c: wrong game data can be the cause) */
     /* (an address in guest memory that is not mapped: what the kernel's map says, and its recent changes there - the
@@ -1172,10 +1270,16 @@ static _Noreturn void crash_report(EXCEPTION_POINTERS *e, DWORD tid) {
             x->Rax, x->Rcx, x->Rdx, x->Rbx, x->Rsp, x->Rbp, x->Rsi, x->Rdi, x->R8, x->R9, x->R10, x->R11, x->R12, x->R13, x->R14, x->R15);
         MEMORY_BASIC_INFORMATION mi;
         u64 lo = x->Rsp - 0xC0, hi = x->Rsp + 0x80;
-        if (VirtualQuery((void *)(uintptr_t)lo, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
-            && (u64)(uintptr_t)mi.BaseAddress + mi.RegionSize >= hi)
+        int stack_ok = VirtualQuery((void *)(uintptr_t)lo, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+                       && (u64)(uintptr_t)mi.BaseAddress + mi.RegionSize >= hi;
+        if (stack_ok)
             for (u64 a = lo; a < hi; a += 32)
                 out("  stack %+5lld: %#llx %#llx %#llx %#llx\n", (long long)(a - x->Rsp), *(u64 *)(uintptr_t)a, *(u64 *)(uintptr_t)(a + 8), *(u64 *)(uintptr_t)(a + 16), *(u64 *)(uintptr_t)(a + 24));
+        /* (v0.5.5) code or data in no loaded module - a return into a hook whose DLL was unloaded (a 0.5.4 report:
+         * "? +0x7ff9..." and nothing more): what the memory there is, and the DLLs unloaded so far (crash_unknown_address) */
+        u64 data = code == EXCEPTION_ACCESS_VIOLATION && fault_addr >= 0x10000 && fault_addr != pc && !crash_in_module(fault_addr)
+                   && !(fault_addr >= RT_MEMBASE && fault_addr - RT_MEMBASE < ASPACE_SIZE) ? fault_addr : 0;
+        if (unknown_address_on() && (!mod || data)) { rt_probing = 1; crash_unknown_address(mod ? 0 : pc, data, stack_ok ? lo : 0, hi); rt_probing = 0; }
     }
     {   /* and the host frames above it */
         CONTEXT ctx = *e->ContextRecord;
@@ -1195,8 +1299,7 @@ static _Noreturn void crash_report(EXCEPTION_POINTERS *e, DWORD tid) {
         }
     }
     gfx_report_compiles(out_line);   /* (a fault in the driver's shader compiler names the program) */
-    void *frames[62];
-    print_frames(frames, unwind(*e->ContextRecord, frames, 62), 1);   /* from the faulting frame */
+    print_frames(frames, nframes, 1);   /* from the faulting frame (taken above) */
     if (fault_addr) {   /* (the other threads too: who else was at work on that memory) */
         out("\nGuest threads:\n");
         kernel_thread_states(out_line);
@@ -1241,6 +1344,55 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS *e) {
     fault.tid = GetCurrentThreadId();
     if (fault.go && SetEvent(fault.go)) for (;;) Sleep(INFINITE);   /* (the reporter ends the process) */
     crash_report(e, fault.tid);
+}
+
+/* (v0.5.5) The last chance, without Windows Error Reporting: what on_fault does not take, one line in play.log before
+ * the process ends - the code, its name, where (module +offset) and which thread - written with WriteFile from a
+ * stack buffer (no heap: it may be what broke, no C runtime lock: a thread may hold it). Then the search goes on, and
+ * the process ends with that code: the launcher, finding no report file, sends one made from the exit code and the end
+ * of play.log (OpenSmash.Core ExitCodeReport.cs).
+ *   covered, by on_fault (a report file): access violations, illegal instructions, stack overflows (while the
+ *     reporter's own thread can still run), integer division by zero, in-page errors;
+ *   covered here (a line in play.log): heap corruption (0xC0000374, raised as an exception by the heap), the
+ *     assertion and fail-fast exceptions (0xC0000420, 0xC0000602), a callback's fatal exception (0xC000041D), seen
+ *     first by a vectored handler; and any other exception nothing handles (a C++ exception out of a driver, a
+ *     breakpoint): the unhandled-exception filter, unless a library put its own in front later;
+ *   NOT catchable in the process: __fastfail (0xC0000409: /GS's stack buffer checks, Control Flow Guard, the C
+ *     runtime's invalid-parameter and abort() paths, drivers' own checks) ends it in the kernel with no handler
+ *     run; TerminateProcess from outside (Task Manager, taskkill, an anti-virus, a driver's watchdog), the
+ *     system's out-of-memory end, a power loss. Only the launcher's exit-code report sees those.
+ * OPENSMASH_EXIT_REPORT=0: none of this (nor play.log's flush once a second: host_main), as before. */
+static int exit_report_on(void) {
+    const char *v = getenv("OPENSMASH_EXIT_REPORT");
+    return !(v && (!strcmp(v, "0") || !_stricmp(v, "off")));
+}
+static void last_chance_line(EXCEPTION_POINTERS *e, const char *how) {
+    static volatile LONG once;
+    if (InterlockedExchange(&once, 1)) return;
+    DWORD code = e->ExceptionRecord->ExceptionCode;
+    const char *name = code == 0xC0000374 ? "heap corruption" : code == 0xC0000409 ? "stack buffer overrun" : code == 0xC0000420 ? "assertion failure"
+                       : code == 0xC0000602 ? "fail-fast exception" : code == 0xC000041D ? "fatal exception in a callback" : code == 0xE06D7363 ? "C++ exception"
+                       : code == 0x80000003 ? "breakpoint" : code == EXCEPTION_ACCESS_VIOLATION ? "access violation" : "exception";
+    u64 pc = (u64)e->ExceptionRecord->ExceptionAddress;
+    HMODULE mod = NULL;
+    char modname[MAX_PATH] = "?", line[640];
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)pc, &mod))
+        GetModuleFileNameA(mod, modname, sizeof modname);
+    const char *base = strrchr(modname, '\\') ? strrchr(modname, '\\') + 1 : modname;
+    int n = snprintf(line, sizeof line, "\n*** last chance (%s): exception %#lx (%s) at %s +%#llx, thread %lu, during %s; no crash report "
+                     "(the launcher sends one from the exit code)\n", how, code, name, base, pc - (u64)mod, GetCurrentThreadId(), phase);
+    DWORD wrote;
+    if (n > 0) WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, (DWORD)(n < (int)sizeof line ? n : (int)sizeof line - 1), &wrote, NULL);
+}
+static LONG WINAPI last_chance_first(EXCEPTION_POINTERS *e) {   /* (a vectored handler, the last one: codes that always end the process) */
+    DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (!rt_probing && (code == 0xC0000374 || code == 0xC0000409 || code == 0xC0000420 || code == 0xC0000602 || code == 0xC000041D))
+        last_chance_line(e, "first");
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI last_chance_unhandled(EXCEPTION_POINTERS *e) {   /* (nothing handled it: the process ends with its code) */
+    last_chance_line(e, "unhandled");
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 #else
 /* ---- Linux and macOS: faults come through signals; other threads' stacks through a signal
@@ -1381,6 +1533,13 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     u64 sp = (u64)uc->uc_mcontext.gregs[REG_RSP];
     int overflow = sig == SIGSEGV && addr + 65536 > sp && addr < sp + 65536;
 #endif
+    void *frames[64];
+#ifdef __APPLE__   /* (from the faulting context: a leaf function's caller is in the link register) */
+    int n = walk_frames(pc, uc->uc_mcontext->__ss.__lr, uc->uc_mcontext->__ss.__fp, frames, 64), from = 0, from_pc = 1;
+#else
+    int n = backtrace(frames, 64), from = 0, from_pc = 0;
+    for (int i = 0; i < n; i++) if ((u64)frames[i] == pc) { from = i; from_pc = 1; break; }   /* (the faulting frame onwards) */
+#endif
     out("\n*** host exception (signal %d: %s%s) during %s", sig, sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error" :
         sig == SIGILL ? "illegal instruction" : sig == SIGFPE ? "arithmetic" : sig == SIGTRAP ? "trap" : sig == SIGABRT ? "abort" : "?",
         overflow ? ", stack overflow" : "", phase);
@@ -1392,17 +1551,16 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
 #else
     if (sig == SIGSEGV || sig == SIGBUS) out(": %s address %s", writing ? "writing" : "reading", rt_describe(addr, name, sizeof name));
 #endif
+#ifdef __APPLE__   /* (a guest's null pointer is the guest space's base here) */
+    u64 low = addr - RT_MEMBASE < ASPACE_BASE + ASPACE_SIZE ? H2G(addr) : addr;
+#else
+    u64 low = addr;
+#endif
+    crash_blame(frames + from, n - from, from_pc, (sig == SIGSEGV || sig == SIGBUS) && !writing && low < 0x1000);
     out("\n");
     if (rt_romfs_warning[0]) out("%s\n", rt_romfs_warning);   /* (hle_fs.c: wrong game data can be the cause) */
     out("host pc %#llx (thread %d %s):\n", pc, (int)me, rt_thread_description(me));
     host_frame("  ", (void *)pc);
-    void *frames[64];
-#ifdef __APPLE__   /* (from the faulting context: a leaf function's caller is in the link register) */
-    int n = walk_frames(pc, uc->uc_mcontext->__ss.__lr, uc->uc_mcontext->__ss.__fp, frames, 64), from = 0, from_pc = 1;
-#else
-    int n = backtrace(frames, 64), from = 0, from_pc = 0;
-    for (int i = 0; i < n; i++) if ((u64)frames[i] == pc) { from = i; from_pc = 1; break; }   /* (the faulting frame onwards) */
-#endif
     for (int i = from + 1; i < n && i < from + 24; i++) host_frame("  host frame ", frames[i]);
     gfx_report_compiles(out_line);   /* (a fault in the shader compiler names the program) */
     print_frames(frames + from, n - from, from_pc);
@@ -2035,12 +2193,10 @@ int rt_is_function(u64 addr) {
  * A function the build already gave a hook slot (tools/hooks.txt `hookable`) is swapped in
  * that slot instead. Returns the address that still reaches the function as it was, 0 if
  * `target` is not a function entry. */
-GuestFn **rt_hook_slot(u64 guest_addr);
-int rt_hook_install(GuestFn **slot, GuestFn *hook, GuestFn **next);
 u64 rt_hook_function(u64 target, u64 replace) {
     static SRWLOCK lock = SRWLOCK_INIT;
-    GuestFn *with = rt_lookup(replace);
     AcquireSRWLockExclusive(&lock);
+    GuestFn *with = rt_lookup(replace);
     u64 slot = (target - SLOT_BASE) >> SLOT_SHIFT;
     u16 slot_m = slot < SLOT_COUNT ? slot_module[slot] : 0;
     if (slot_m & CLONE_FLAG) slot_m = 0;   /* (a script module without an NRO: not hooked this way) */
@@ -2073,7 +2229,7 @@ u64 rt_hook_function(u64 target, u64 replace) {
         }
     }
     u64 original = rt_native(original_fn, "original of a hooked function");
-    __atomic_store_n(at, with, __ATOMIC_RELEASE);
+    if (!rt_hook_route(target, replace, at, hook_slot, with)) rt_fatal("out of memory recording a Skyline hook");
     memset((void *)lookup_cache, 0, sizeof lookup_cache);
     ReleaseSRWLockExclusive(&lock);
     return original;
@@ -2465,6 +2621,7 @@ int main(int argc, char **argv) {
 #ifdef SSBU_GAME_DLL
     if (!game_open(0)) return 4;
 #endif
+    rt_build_commit_boot();   /* (the commit this build is, and the sources': SSBU_BUILD_COMMIT_CHECK) */
     if (!game_version_ok()) return 4;
     for (int i = options; i < argc; i++) {
         if (!strcmp(argv[i], "--trace")) rt_trace = 1;
@@ -2474,6 +2631,8 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     crash_reporter_start();
     AddVectoredExceptionHandler(1, on_fault);
+    int exit_report = exit_report_on();
+    if (exit_report) { AddVectoredExceptionHandler(0, last_chance_first); SetUnhandledExceptionFilter(last_chance_unhandled); }
     if (getenv("SSBU_DEBUG_CAMERA_HUNT")) { AddVectoredExceptionHandler(1, hunt_fault); frame_hook_add(FRAME_HOOK_END, 300, NULL, hunt_scan, NULL); }
     dump_helper_start();
 #else
@@ -2494,6 +2653,10 @@ int main(int argc, char **argv) {
     movie_test_start();
     test_fight_start();
 #ifndef _WIN32
+#ifndef __APPLE__
+    void gfx_nv_cache_early(void);   /* (gpu_d3d11.c, #638: NVIDIA's driver cache path before SDL loads the Vulkan driver) */
+    gfx_nv_cache_early();
+#endif
     rt_window_init();   /* (SDL wants its window and events on the main thread, which then runs them) */
 #endif
 #ifndef __APPLE__   /* (ultrawide: Windows and Linux; on Linux after the window, so "auto" knows the monitor) */
@@ -2507,7 +2670,15 @@ int main(int argc, char **argv) {
     /* Guest call depth becomes host call depth, so the guest runs on a thread with a large stack. */
     HANDLE t = CreateThread(NULL, 512ull << 20, guest_main, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
 #ifdef _WIN32
-    while (WaitForSingleObject(t, status_every ? status_every * 1000 : INFINITE) == WAIT_TIMEOUT) print_status();
+    if (!exit_report)
+        while (WaitForSingleObject(t, status_every ? status_every * 1000 : INFINITE) == WAIT_TIMEOUT) print_status();
+    else   /* (v0.5.5: stdout is fully buffered into a pipe or a file on Windows - _IOLBF is _IOFBF there - so its lines are
+            * flushed once a second, here, on a thread that does nothing else; a process that dies suddenly (exit_report_on)
+            * leaves at most a second of them out of play.log. stderr is unbuffered.) */
+        for (ULONGLONG status_at = GetTickCount64() + (ULONGLONG)status_every * 1000; WaitForSingleObject(t, 1000) == WAIT_TIMEOUT;) {
+            fflush(stdout);
+            if (status_every && GetTickCount64() >= status_at) { status_at += (ULONGLONG)status_every * 1000; print_status(); }
+        }
 #else
     (void)t;
     if (status_every > 0) CloseHandle(CreateThread(NULL, 0, status_thread, NULL, 0, NULL));

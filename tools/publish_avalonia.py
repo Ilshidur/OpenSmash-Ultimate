@@ -6,6 +6,7 @@ Output: dist/launcher/<rid> (self-contained; users do not need .NET).
 """
 import argparse
 import json
+import os
 import pathlib
 import plistlib
 import shutil
@@ -80,20 +81,52 @@ def copy_notices(output):
     (destination / "packages.txt").write_text("\n".join(sorted(packages)) + "\n", encoding="utf-8")
 
 
+def default_layout(rid, environ=None):
+    """The layout when --layout is not given: folder for macOS, single-file elsewhere. On Apple Silicon a compressed
+    single-file .NET 8 program crashed at start in its TLS/HTTP code (an AccessViolationException, dotnet/runtime#123324,
+    #542): the single file started 0 times in 20 on the reporter's Mac, the folder 20 in 20. Inside the .app bundle
+    the folder looks the same to the user. OPENSMASH_MAC_SINGLE_FILE=1 keeps the single file on macOS too (the old
+    default)."""
+    environ = os.environ if environ is None else environ
+    if rid.startswith("osx") and environ.get("OPENSMASH_MAC_SINGLE_FILE", "") != "1":
+        return "folder"
+    return "single-file"
+
+
+ICONS = "opensmash-fighter-icons.zip"
+
+
+def icons_folder(rid, output):
+    """Where the fighter icons go in a published launcher: beside the program (its AppContext.BaseDirectory), on macOS the
+    app's Contents/Resources (a file in Contents/MacOS would be taken for code by codesign; Fighters.cs looks there too)."""
+    if rid.startswith("osx"):
+        return output / "OpenSmash.Avalonia.app" / "Contents" / "Resources"
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rid", required=True, choices=RIDS)
     parser.add_argument("--configuration", choices=("Release", "Debug"), default="Release")
     parser.add_argument("--output-root", type=pathlib.Path, default=ROOT / "dist" / "avalonia")
-    parser.add_argument("--layout", choices=("single-file", "folder"), default="single-file",
-                        help="single-file bundles/compresses the runtime and native libraries (default)")
+    parser.add_argument("--layout", choices=("single-file", "folder"),
+                        help="single-file bundles/compresses the runtime and native libraries (default on Windows and "
+                             "Linux); folder leaves them beside the program (default on macOS, see default_layout)")
     parser.add_argument("--version", help="the release's version (X.Y.Z[-pre]): the program's and the macOS bundle's")
+    parser.add_argument("--icons", type=pathlib.Path,
+                        help="the release's opensmash-fighter-icons.zip (tools/release/fighter_icons.py), shipped beside the "
+                             "launcher (macOS: the app's Contents/Resources, outside the signed code), where "
+                             "OpenSmash.Core/Fighters.cs looks first")
     parser.add_argument("--source-manifest", type=pathlib.Path,
                         help="embed a checksum-pinned release source manifest prepared by prepare_desktop_source.py")
     args = parser.parse_args()
+    if args.icons is not None and not args.icons.is_file():
+        parser.error(f"--icons: no such file: {args.icons}")
     if args.version is not None and not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", args.version):
         parser.error("--version: X.Y.Z or X.Y.Z-pre")
     rid = args.rid
+    if args.layout is None:
+        args.layout = default_layout(rid)
     source_properties = []
     if args.version:
         source_properties.append(f"-p:Version={args.version}")
@@ -156,6 +189,10 @@ def main():
             shutil.copytree(published, target, dirs_exist_ok=True)
         legal = target.parent / "Resources" if rid.startswith("osx") else output
         shutil.copytree(notices, legal, dirs_exist_ok=True)
+        if args.icons is not None:
+            icons_dir = icons_folder(rid, output)
+            icons_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(args.icons, icons_dir / ICONS)
     if rid.startswith("osx"):
         contents = target.parent
         icon = {"CFBundleIconFile": "OpenSmash"} if mac_icon(contents / "Resources") else {}

@@ -51,6 +51,8 @@ namespace OpenSmash.Launcher
             // Per-monitor aware: the windows are drawn at the screen's own resolution. Both forms scale everything
             // they paint from their client height, and Theme.WindowSize sizes them for the monitor's scaling.
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            // (v0.5.5) the launcher's own crashes written and reported (SetupReports.cs; OPENSMASH_SETUP_REPORTS=0: not)
+            SetupReports.InstallCrashHandlers();
 
             // Ensure single instance
             using var mutex = new Mutex(true, "Global\\OpenSmashLauncher", out bool createdNew);
@@ -64,6 +66,7 @@ namespace OpenSmash.Launcher
             // Resolve repo root (where the .exe lives, or the repo above its build output folder)
             string repo = ProjectSetup.ExeRoot(AppContext.BaseDirectory);
             UiLocale.Initialize(repo);
+            if (ProjectSetup.IsProject(repo)) SetupReports.Root = repo;
 
             // Extract embedded resources (PowerShell scripts, icon) to a temp folder
             string workDir = Path.Combine(Path.GetTempPath(), "OpenSmash_" + Guid.NewGuid().ToString("N")[..8]);
@@ -100,6 +103,7 @@ namespace OpenSmash.Launcher
             }
 
             UiLocale.Initialize(repo);
+            SetupReports.Root = repo;
 
             // No build yet (or --installer): Install OpenSmash comes first.
             if (!GameFolder.IsBuilt(repo) || args.Contains("--installer", StringComparer.OrdinalIgnoreCase))
@@ -153,7 +157,7 @@ namespace OpenSmash.Launcher
         static readonly string[] ClearedVars =
         {
             "SSBU_NET_BACKEND", "SSBU_YUZU_PASSWORD", "SSBU_YUZU_TOKEN", "SSBU_DATA_ROOT", "SSBU_INPUT", "SSBU_RENDERER", "SSBU_DISPLAY", "SSBU_NET_HOST", "SSBU_NET_RELAY", "SSBU_NET_BIND",
-            "SSBU_NET_ROOM", "SSBU_NET_NAME", "SSBU_NET_DIRECT", "SSBU_NET_PORT"
+            "SSBU_NET_ROOM", "SSBU_NET_NAME", "SSBU_NET_DIRECT", "SSBU_NET_PORT", "SSBU_PRIVATE_PLAY"
         };
 
         // The setup: tools\install_opensmash.ps1, else tools\install_windowsmash.ps1 in a copy from before the rename
@@ -193,11 +197,14 @@ namespace OpenSmash.Launcher
         [DllImport("user32.dll")]
         static extern bool AllowSetForegroundWindow(int dwProcessId);
 
-        public static Process? StartGame(string repo, string? onlinePassFile = null)
+        public static Process? StartGame(string repo, string? onlinePassFile = null, IDictionary<string, string>? extraEnv = null)
         {
             string exe = Path.Combine(BuildDir(repo), "ssbu.exe");
             if (!File.Exists(exe)) return null;
             string log = Path.Combine(BuildDir(repo), "play.log");
+            // (0.6.0) the save completed first, while the game is still closed: everything unlocked and already shown, so the
+            // game announces nothing new (OpenSmash.Core CompleteSave.cs; Settings > Save, SSBU_COMPLETE_SAVE; build\complete_save.log)
+            OpenSmash.Core.CompleteSave.Apply(repo);
             // The last session's log kept as play.prev.log: a player who starts again before sending it still has it
             // (the settings' Experimental tab, "Open log folder"; docs/adr/0002).
             try { if (File.Exists(log) && new FileInfo(log).Length > 0) File.Copy(log, Path.Combine(BuildDir(repo), "play.prev.log"), true); } catch { }
@@ -215,9 +222,40 @@ namespace OpenSmash.Launcher
             foreach (string v in ClearedVars) psi.EnvironmentVariables.Remove(v);
             psi.EnvironmentVariables[OpenSmash.Core.VersionInfo.EnvName] = OpenSmash.Core.VersionInfo.Launcher;   // (the game's Esc menu shows it)
             if (onlinePassFile != null) psi.EnvironmentVariables["SSBU_ONLINE_TICKET_FILE"] = onlinePassFile;   // (v0.5.0: the account's lobby ticket)
+            if (extraEnv != null) foreach (var (key, value) in extraEnv) psi.EnvironmentVariables[key] = value;   // (Host / Join)
             var proc = StartLogged(psi, log);
             if (proc != null) try { AllowSetForegroundWindow(proc.Id); } catch { }
             return proc;
+        }
+
+        delegate bool WindowProc(IntPtr window, IntPtr data);
+        [DllImport("user32.dll")] static extern bool EnumWindows(WindowProc proc, IntPtr data);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+        static bool IsGameWindow(IntPtr w) { var n = new StringBuilder(64); return GetClassName(w, n, n.Capacity) > 0 && n.ToString().Equals("ssbu", StringComparison.OrdinalIgnoreCase); }
+
+        /// <summary>(v0.5.5) the launcher wants the game closed: WM_CLOSE to its window (class "ssbu") first - the game's own close
+        /// (runtime/gpu_window.c: the session's summary with clean_exit true, the caches saved) - and Kill only when it
+        /// has not ended after waitMs (or has no window). Before, Kill at once: telemetry counted that as a crash.
+        /// OPENSMASH_CLEAN_EXIT=0: Kill at once, as before. True when it ended by itself.</summary>
+        public static bool Close(Process proc, int waitMs = 2000)
+        {
+            try
+            {
+                if (proc.HasExited) return true;
+                string v = (Environment.GetEnvironmentVariable("OPENSMASH_CLEAN_EXIT") ?? "").Trim();
+                bool asked = false;
+                if (!(v == "0" || v.Equals("off", StringComparison.OrdinalIgnoreCase)))
+                {
+                    uint id = (uint)proc.Id;
+                    EnumWindows((w, _) => { if (GetWindowThreadProcessId(w, out uint pid) != 0 && pid == id && IsGameWindow(w)) asked |= PostMessage(w, 0x0010, IntPtr.Zero, IntPtr.Zero); return true; }, IntPtr.Zero);
+                }
+                if (asked && proc.WaitForExit(waitMs)) return true;
+                proc.Kill();
+            }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { }
+            return false;
         }
 
         /// <summary>psi (its output redirected) started, every line it writes appended to log. A game started again from
@@ -247,6 +285,11 @@ namespace OpenSmash.Launcher
         /// (and HasExited) come with proc's own end, the first of them; WaitForExit() with no time limit waits for the end
         /// of the redirected output too, which a game started again keeps open until it ends (and all its lines are in
         /// the log by then).</summary>
-        public static Task Ended(Process proc) => Task.Run(() => { try { proc.WaitForExit(); } catch { } });
+        /// <returns>proc's exit code (a game started again from its settings: the first one's, 0), null if not known</returns>
+        public static Task<int?> Ended(Process proc) => Task.Run(() =>
+        {
+            try { proc.WaitForExit(); return (int?)proc.ExitCode; }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
+        });
     }
 }

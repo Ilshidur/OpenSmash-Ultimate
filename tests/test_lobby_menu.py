@@ -405,8 +405,8 @@ class Pages(MenuTest):
         m.key('BKSP')
         self.assertEqual(m.labels()[2], 'Keyboard keys...')
         m.type('3')
-        self.assertEqual(m.labels(), ['Now', 'Play online in', 'Your name', 'Direct connections', 'Input delay'] + (['Rollback netcode'] if os.name == 'nt' else [])
-                         + ['Netplay version'])   # (offline: no code)
+        self.assertEqual(m.labels(), ['Now', 'Play online in', 'Your name', 'Direct connections', 'Input delay'] + (['Rollback netcode'] if os.name == 'nt' or sys.platform.startswith('linux') else [])
+                         + ['Netplay version'])   # (offline: no code; rollback: Windows and Linux)
         m.type('6')
         self.assertEqual(m.labels(), ['Mods', 'ARCropolis code patches', 'No mod installed'])   # (the harness has no mods)
         m.type('7')
@@ -885,7 +885,8 @@ class Region(MenuTest):
         self.assertIn('Server region', e.labels())
         self.assertNotIn('Epic', ' '.join(e.labels()))
         e.go_to('Play online in')
-        e.key('LEFT')   # (the first choice: around to the last, This network)
+        e.key('LEFT')   # (the first choice: around to the last, Host a room; then This network)
+        e.key('LEFT')
         self.assertEqual((e.row('Play online in')['value'], e.file('online_server.txt')), ('this network (LAN)', 'lan'))
 
     def test_auto_then_each_region(self):

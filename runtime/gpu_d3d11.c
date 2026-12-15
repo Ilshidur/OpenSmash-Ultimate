@@ -450,6 +450,22 @@ static void warm_start(void);
 #ifdef _WIN32
 #define WARM_GAME "Local\\ssbu-game-running"
 static HANDLE game_mutex;                          /* (WARM_GAME) held while the game runs: ssbu --warm-shaders pauses for it */
+#else
+/* (Linux) WARM_GAME's counterpart: <shader cache>/game.lock, which every game holds shared (flock) while it
+ * runs. Prepare Shaders (tools/shader_aot.py game_running) pauses its compile for it, and the warm pass (ssbu
+ * --warm-shaders, below) stops for it. Without it both went on at full pace beside the game: the Linux launcher
+ * starts Prepare Shaders by itself since #589, and a Steam Deck's 4 cores and shared power were left to the
+ * compile in the menus and the first matches. */
+#define WARM_GAME_LOCK "game.lock"
+static const char *cache_dir(void);
+static void game_lock_take(void) {
+    static int fd = -1;   /* (kept open for the process's life: the lock goes with it) */
+    if (fd >= 0) return;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/" WARM_GAME_LOCK, cache_dir());
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0 && flock(fd, LOCK_SH)) { close(fd); fd = -1; }
+}
 #endif
 
 /* Direct3D 11 is DXVK's: always on Linux; on Windows when d3d11.dll is not the system's (the
@@ -553,6 +569,19 @@ static void adapter_name(const DXGI_ADAPTER_DESC1 *d, char *out, size_t size) {
     for (; i + 1 < size && d->Description[i]; i++) out[i] = d->Description[i] < 128 ? (char)d->Description[i] : '?';
     out[i] = 0;
 }
+
+#ifndef _WIN32
+/* (#638, host.c, before SDL makes the window) NVIDIA's driver cache in the game's folder. SDL loads libvulkan.so.1
+ * while it makes the window, and NVIDIA's driver reads __GL_SHADER_DISK_CACHE_PATH as it loads: set later (the first
+ * gfx_adapter_names or pick_adapter, which Linux did not reach at all), the game's own runs kept their GPU code in
+ * ~/.cache/nvidia/GLCache and never read what Prepare Shaders' warm pass put in <shader cache>/nvidia.
+ * SSBU_NV_CACHE_EARLY=0: not here (as v0.5.4). */
+void gfx_nv_cache_early(void) {
+    const char *e = getenv("SSBU_NV_CACHE_EARLY");
+    if (e && !strcmp(e, "0")) return;
+    nv_cache_vulkan_setup(cache_dir());
+}
+#endif
 
 /* The graphics cards' names, fastest first, without the software ones (the settings menu). */
 int gfx_adapter_names(char names[][64], int max) {
@@ -701,6 +730,8 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
      * compile for it, and its workers on every core left a 4-core laptop's start nothing: it stopped
      * after "drawing with", before the built-in shaders were compiled) */
     game_mutex = CreateMutexA(NULL, FALSE, WARM_GAME);
+#else
+    game_lock_take();   /* (the same for Linux: WARM_GAME_LOCK) */
 #endif
     gfx_renderer_start(window);   /* (display.ini's renderer: this one draws unless another can: gpu_renderer.c) */
 
@@ -1323,8 +1354,9 @@ static u64 total_ram_bytes(void) {
 }
 
 static void prewarm_budget_default(u64 ram) {
-    if (on_dxvk()) {   /* (DXVK: a third of the PC's memory, for its whole-cache prewarm) */
-        if (ram / 3 > prewarm_budget) prewarm_budget = ram / 3;
+    if (on_dxvk()) {   /* (DXVK: quarter of RAM, capped at 2.5 GB, so prewarm covers menus + common fight + recent shaders without multi-GB bloat; SSBU_SHADER_PREWARM_MB overrides) */
+        if (ram / 4 > prewarm_budget) prewarm_budget = ram / 4;
+        if (prewarm_budget > (2560ull << 20)) prewarm_budget = 2560ull << 20;
         return;
     }
     if (ram / 8 > prewarm_budget) prewarm_budget = ram / 8;
@@ -1684,11 +1716,25 @@ static int prewarm_queue_file(const char *fname, Shader **head, Shader **tail, P
  * number caps the queue at that many programs. */
 #define PREWARM_LIST_TOTAL 6000
 static u32 prewarm_queue_named(const char *list, u32 total, Shader **head, Shader **tail, Prewarm ***order, u32 *cap, u32 *queued, u32 *listed);
-static u32 prewarm_queue_list(Shader **head, Shader **tail, Prewarm ***order, u32 *cap, u32 *queued, u32 *listed) {
+static u32 prewarm_list_total(void) {
     const char *set = getenv("SSBU_SHADER_PREWARM_LIST");
     u32 total = set && *set ? (u32)strtoul(set, NULL, 10) : PREWARM_LIST_TOTAL;
     if (set && *set && total < 2) total = total ? PREWARM_LIST_TOTAL : 0;   /* (=1 was "on" before the number meant a total) */
-    return prewarm_queue_named("shader_prewarm.txt", total, head, tail, order, cap, queued, listed);
+    return total;
+}
+static u32 prewarm_queue_list(Shader **head, Shader **tail, Prewarm ***order, u32 *cap, u32 *queued, u32 *listed) {
+    return prewarm_queue_named("shader_prewarm.txt", prewarm_list_total(), head, tail, order, cap, queued, listed);
+}
+/* (prewarm_main, before prewarm_queue_list) the programs any fight draws (media/shader_prewarm_common.txt: the common
+ * group of tools/dev/pipeline_sweep.py groups, the menus' left out), within the same total. shader_prewarm.txt is in the
+ * sweep's order, so the queue's total (6,000) and the memory budget cut it at a place that says nothing about use: in
+ * the players' logs of 2026-11-25..12-03, 70 NVIDIA sessions whose prewarm went over its budget loaded 4,071 programs at
+ * first use (logged as "loaded from the disk cache in N ms": about 1 s each on average), 3,685 of them in shader_prewarm.txt past what was made; 1,173 of those
+ * (29%) are in this list's 1,522, which now come before the rest. SSBU_SHADER_PREWARM_COMMON=0: not read (the order before). */
+static u32 prewarm_queue_common(Shader **head, Shader **tail, Prewarm ***order, u32 *cap, u32 *queued, u32 *listed) {
+    const char *set = getenv("SSBU_SHADER_PREWARM_COMMON");
+    if (set && *set == '0') return 0;
+    return prewarm_queue_named("shader_prewarm_common.txt", prewarm_list_total(), head, tail, order, cap, queued, listed);
 }
 /* (the same for any list: shader_prewarm.txt, shader_prewarm_first.txt) */
 static u32 prewarm_queue_named(const char *list, u32 total, Shader **head, Shader **tail, Prewarm ***order, u32 *cap, u32 *queued, u32 *listed) {
@@ -1910,7 +1956,8 @@ static DWORD WINAPI prewarm_main(void *unused) {
     /* then the programs the game draws in normal play (media/shader_prewarm.txt, from a played cache) that Prepare
      * Shaders put in this cache: a new player's cache has those files but none dated as played, so without the list
      * each would be made at its first draw (30-125 ms on NVIDIA, issue #227) */
-    u32 listed = 0, shipped = 0;
+    u32 listed = 0, shipped = 0, common_listed = 0, common = 0;
+    if (table && order) common = prewarm_queue_common(&head, &tail, &order, &order_cap, &queued, &common_listed);
     if (table && order) shipped = prewarm_queue_list(&head, &tail, &order, &order_cap, &queued, &listed);
     if (!queued) { free(order); InterlockedExchange(&prewarm_listed, 2); return 0; }
     prewarm_total = (LONG)queued;
@@ -1924,7 +1971,10 @@ static DWORD WINAPI prewarm_main(void *unused) {
                      : unplayed == UNPLAYED_VS ? "the played programs and the unused vertex ones"
                      : "the played programs";
     fprintf(stderr, "[gfx] prewarm: %u shaders the menus draw first (%u listed), %u from the disk cache (%s), %u more from the shipped list (%u programs played), on %u threads, %ld during a fight after the first %d s\n",
-            first, first_listed, queued - shipped - first, mode, shipped, listed, ncompilers - 1, (long)prewarm_after, PREWARM_FULL_MS / 1000);
+            first, first_listed, queued - shipped - common - first, mode, shipped + common, listed, ncompilers - 1, (long)prewarm_after, PREWARM_FULL_MS / 1000);
+    if (common_listed)
+        fprintf(stderr, "[gfx] prewarm: %u of the shipped list's are the ones any fight draws, made before the rest (%u listed; SSBU_SHADER_PREWARM_COMMON=0: not first)\n",
+                common, common_listed);
     if (warm_mode >= 2) warm_prewarmed(order, queued);
     free(order);
     return 0;
@@ -2251,7 +2301,7 @@ static int by_u64(const void *a, const void *b) {
 
 #ifdef _WIN32
 /* ---- ssbu --warm-shaders <cache dir> <adapter LUID, hex>: started as the game closes. Each
- * thread draws programs once on a device of its own (compiling on the thread itself), then lets
+ * thread draws programs once on a device of its own (made as the game makes its own: SSBU_WARM_GAME_DEVICE), then lets
  * the device go, so the driver keeps the GPU code in its disk cache. It runs in Windows'
  * background mode at idle priority (processor, disk and memory below what the user does), and
  * each game holds a mutex while it runs (WARM_GAME): once one does, the threads stop after the
@@ -2278,8 +2328,16 @@ static DWORD WINAPI warm_worker(void *arg) {
     ID3D11DeviceContext *c = NULL;
     /* (SSBU_D3D_DEBUG: Direct3D's debug layer, a draw it refused counted as not drawn, its message on stderr) */
     UINT debug = getenv("SSBU_D3D_DEBUG") ? D3D11_CREATE_DEVICE_DEBUG : 0;
+    /* SSBU_WARM_GAME_DEVICE (on unless 0): the device is made as the game makes its rendering device (init: BGRA support,
+     * the driver's own threads on). Made with D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, as before, AMD's
+     * driver (RX 6800 XT, 32.0.21045) cached nothing the game's device could use for a VERTEX program: a test program's 8
+     * vertex programs drawn so in one process still took the next process's Present 2.0 s (cold: 2.6 s), drawn with the
+     * game's flags 5 ms; a whole warm pass (1,506 programs, 12 min) left the first game as cold as without it (128 frames
+     * over 50 ms against 138). Pixel programs were reused either way. 0: the old flags. */
+    const char *gd = getenv("SSBU_WARM_GAME_DEVICE");
+    UINT flags = gd && gd[0] == '0' ? D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS : D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     if (FAILED(D3D11CreateDevice((IDXGIAdapter *)r->adapter, r->adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, NULL,
-                                 D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS | debug, levels, 2, D3D11_SDK_VERSION, &d, NULL, &c)))
+                                 flags | debug, levels, 2, D3D11_SDK_VERSION, &d, NULL, &c)))
         return 1;
     ID3D11InfoQueue *iq = NULL;
     if (debug && FAILED(ID3D11Device_QueryInterface(d, &IID_ID3D11InfoQueue, (void **)&iq))) iq = NULL;
@@ -2554,8 +2612,9 @@ int gfx_warm_shaders_main(const char *dir, const char *luid) {
  * made. Each thread here draws programs once on a device of its own, into a 1x1 target, so both
  * caches (DXVK's state cache and Mesa's/RADV's shader cache) have them before the game first
  * needs them. There is no window or swap chain. warm.done and warm.log work as on Windows; a
- * lock file keeps two passes apart. Rewarm (the argument, or SSBU_SHADER_WARM_ALL=1) ignores
- * warm.done, as does a different exe, DXVK library, or SSBU_WARM_DRIVER. */
+ * lock file keeps two passes apart, and a game that starts stops the pass (WARM_GAME_LOCK: exit
+ * code 3). Rewarm (the argument, or SSBU_SHADER_WARM_ALL=1) ignores warm.done, as does a different
+ * exe, DXVK library, or SSBU_WARM_DRIVER. */
 typedef struct WarmRun {
     const char *dir;
     Found *files;
@@ -2578,6 +2637,18 @@ static int warm_lock(const char *dir) {
         return busy ? -2 : -1;
     }
     return fd;
+}
+
+/* Whether a game runs now (it holds WARM_GAME_LOCK shared, game_lock_take): taken exclusively, and let go at once,
+ * only when none does. */
+static int game_running(const char *dir) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/" WARM_GAME_LOCK, dir);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int running = flock(fd, LOCK_EX | LOCK_NB) && (errno == EWOULDBLOCK || errno == EAGAIN);
+    close(fd);
+    return running;
 }
 
 /* The driver's part of warm.done's key, which a driver update changes (as the UMD version does on
@@ -2792,8 +2863,8 @@ int gfx_warm_shaders_main(const char *dir, const char *arg) {
     if (lock < 0) fprintf(stderr, "[warm] cannot make %s/warm.lock (%s): going on without it\n", dir, strerror(errno));
     nv_cache_vulkan_setup(dir);   /* (NVIDIA: the GPU code it compiles goes where the game will read it, gpu_nvcache.c) */
     int rewarm = (arg && !strcmp(arg, "rewarm")) || (getenv("SSBU_SHADER_WARM_ALL") && atoi(getenv("SSBU_SHADER_WARM_ALL")));
-    /* the processor below what the user does, as the compile workers are (the game is not running:
-     * Prepare Shaders is) */
+    /* the processor below what the user does, as the compile workers are (Prepare Shaders runs it; a game
+     * that starts meanwhile stops it: game_running) */
     setpriority(PRIO_PROCESS, 0, 10);
     if (!rt_video_init()) {   /* (DXVK's SDL window system, without a window) */
         fprintf(stderr, "[warm] not warmed: DXVK needs SDL's video system, which could not start\n");
@@ -2871,16 +2942,19 @@ int gfx_warm_shaders_main(const char *dir, const char *arg) {
     u8 finished[6];
     memset(finished, 0, sizeof finished);
     u32 started = 0;
-    for (u32 i = 0; i < nthreads && before + i < r.n; i++)
+    /* (a game running: none drawn now, exit code 3 - Prepare Shaders starts the pass again once it has closed) */
+    if (before < r.n && game_running(dir)) r.stop = 1;
+    for (u32 i = 0; i < nthreads && before + i < r.n && !r.stop; i++)
         if ((threads[started] = CreateThread(NULL, 16 << 20, warm_worker, &r, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL))) started++;
     if (!started) {
         if (before >= r.n) fprintf(stderr, "[warm] all %u shaders were drawn by an earlier run\n", r.n);
+        else if (r.stop) fprintf(stderr, "[warm] a game is running: %u shaders left for once it has closed\n", r.n - before);
         else fprintf(stderr, "[warm] cannot start the warm threads: the cache was not warmed\n");
         free(r.done);
         free(r.files);
         if (r.adapter) IDXGIAdapter1_Release(r.adapter);
         if (lock >= 0) close(lock);
-        return before >= r.n ? 0 : 1;
+        return before >= r.n ? 0 : r.stop ? 3 : 1;
     }
     fprintf(stderr, "[warm] %u shaders to draw on %s (%u already done), up to %u threads%s%s\n", r.n - before, name, before, started,
             rewarm ? " - rewarming" : "", env || later_pass ? "" : " - a full pass: one thread while the caches are written");
@@ -2899,6 +2973,10 @@ int gfx_warm_shaders_main(const char *dir, const char *arg) {
             }
         }
         if (!live) break;
+        if (!r.stop && game_running(dir)) {   /* (as on Windows: the threads stop after the programs they are drawing) */
+            InterlockedExchange(&r.stop, 1);
+            fprintf(stderr, "[warm] a game started: stopping; the rest is drawn once it has closed\n");
+        }
         LONG at = r.next;
         if (at > (LONG)r.n) at = (LONG)r.n;
         /* (only work whose batch has finished, not just been drawn; before: earlier runs) */
@@ -2950,7 +3028,7 @@ int gfx_warm_shaders_main(const char *dir, const char *arg) {
         u32 left = r.n - ndone;
         char rest[160];
         if (no_device) snprintf(rest, sizeof rest, "no Direct3D 11 device (Vulkan): the cache was not warmed");
-        else if (left) snprintf(rest, sizeof rest, "%u left for the next run", left);
+        else if (left) snprintf(rest, sizeof rest, "%u left for the next run%s", left, r.stop ? " (a game started)" : "");
         else snprintf(rest, sizeof rest, "all %u of the cache drawn", r.n);
         fprintf(out, "%04u-%02u-%02u %02u:%02u: %ld shaders drawn once on %s in %.1f s, %ld of them took over %.0f ms to create or draw, %ld not drawn; "
                      "%u drawn before; %s\n",
@@ -2967,7 +3045,7 @@ int gfx_warm_shaders_main(const char *dir, const char *arg) {
     free(r.files);
     if (r.adapter) IDXGIAdapter1_Release(r.adapter);
     if (lock >= 0) close(lock);
-    return no_device ? 1 : 0;
+    return no_device ? 1 : r.stop && ndone < r.n ? 3 : 0;   /* (3: a game started; Prepare Shaders carries on after it) */
 }
 #endif
 
@@ -3235,14 +3313,18 @@ static u64 table_hash(const ShaderInfo *info, CbufSource *src) {
  * for the whole run: gigabytes, until the system ran out. Past SSBU_SHADER_KEEP of them (default
  * 2500; 0: keep all), the ones no draw has asked for in a minute are released, least recently
  * used first, and the program loads again from the disk cache at its next use (a load, not a
- * compile: a few ms on a compiler thread, the draw skipped meanwhile, as at its first use). */
+ * compile: a few ms on a compiler thread, the draw skipped meanwhile, as at its first use).
+ * Only the game's own programs count toward SSBU_SHADER_KEEP: the prewarm's untaken ones have their
+ * own memory budget (SSBU_SHADER_PREWARM_MB) and cannot be put away, so counting them put away the
+ * game's recently used programs to no end, each loaded again at its next use (#622: with a large
+ * prewarm, a brief missing object every so often). SSBU_SHADER_KEEP_PREWARM=1 counts them as before. */
 /* What a program is made from (a put-away one whose cache file has gone is translated again from it). */
 typedef struct ShaderSrc { const u8 *p; u32 size; int stage; u32 vs_outputs; const u32 *local; u32 shared; const CbufSource *src; int alpha_tested; } ShaderSrc;
 
 static char *shader_make_hlsl(const ShaderSrc *o, ShaderInfo *info) {
-    return o->stage == SHADER_COMPUTE ? shader_hlsl_cs(o->p, o->size, o->local, o->shared, info, read_cbuf_word, o->src)
-         : o->alpha_tested            ? shader_hlsl_alpha_tested(o->p, o->size, o->vs_outputs, info, read_cbuf_word, o->src)
-                                      : shader_hlsl_ex(o->p, o->size, o->stage, o->vs_outputs, info, read_cbuf_word, o->src);
+    return o->stage == SHADER_COMPUTE ? shader_hlsl_cs(o->p, o->size, o->local, o->shared, info, read_cbuf_word, (void *)o->src)
+         : o->alpha_tested            ? shader_hlsl_alpha_tested(o->p, o->size, o->vs_outputs, info, read_cbuf_word, (void *)o->src)
+                                      : shader_hlsl_ex(o->p, o->size, o->stage, o->vs_outputs, info, read_cbuf_word, (void *)o->src);
 }
 
 static Shader *touched(Shader *s, const ShaderSrc *o) {
@@ -3274,7 +3356,9 @@ static int by_use(const void *a, const void *b) {
 /* (render thread, once a frame) */
 static void evict_shaders(void) {
     static u32 keep = ~0u;
+    static int count_prewarm = -1;
     if (keep == ~0u) { const char *e = getenv("SSBU_SHADER_KEEP"); keep = e ? (u32)atoi(e) : 2500; }
+    if (count_prewarm < 0) { const char *e = getenv("SSBU_SHADER_KEEP_PREWARM"); count_prewarm = e && atoi(e) > 0; }
     if (!keep || gfx_stat_presented % 60) return;
     u32 made = 0, old = 0;
     for (u32 i = 0; i < shader_count; i++)
@@ -3282,10 +3366,10 @@ static void evict_shaders(void) {
             made++;
             if (gfx_stat_presented - shader_cache[i]->used > 3600) old++;
         }
-    /* (the prewarm's programs no draw has taken yet are live too, up to thousands: they cannot be put away, so the
-     * game's own are put away for them) */
+    /* (the prewarm's programs no draw has taken yet are live too, up to thousands: they cannot be put away, so with
+     * SSBU_SHADER_KEEP_PREWARM=1 the game's own are put away for them) */
     LONG pw = prewarm_ready - prewarm_taken;
-    u32 live = made + (pw > 0 ? (u32)pw : 0);
+    u32 live = made + (count_prewarm && pw > 0 ? (u32)pw : 0);
     if (live <= keep || !old) return;
     Shader **list = malloc(sizeof *list * old);
     if (!list) return;
@@ -6783,6 +6867,44 @@ static void clear_channels(Surface *s, const float color[4], u32 mask) {
 
 u64 gfx_stat_blits;
 static ID3D11SamplerState *point_sampler;
+
+/* (gpu.c's copy engine) a 4-byte colour surface starting at `guest`, read back to the game's size
+ * (render scale's larger texture sampled down): a picture the GPU drew that the game then copies
+ * out of memory (a Mii fighter's icon, saved with the fighter). */
+int d3d11_surface_pixels(u64 guest, u32 *width, u32 *height, u8 **pixels) {
+    if (!enter()) return 0;
+    Surface *s = NULL;
+    for (u32 i = 0; i < nsurfaces && !s; i++)
+        if (surfaces[i].tex && !surfaces[i].depth && surfaces[i].guest == guest) s = &surfaces[i];
+    int four = s && (s->storage == DXGI_FORMAT_R8G8B8A8_UNORM || s->storage == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                     s->storage == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || s->storage == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                     s->storage == DXGI_FORMAT_B8G8R8A8_TYPELESS || s->storage == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    if (!four) { leave(); return 0; }
+    forget_draw_state();
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D_GetDesc(s->tex, &td);
+    td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
+    td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc.Count = 1; td.SampleDesc.Quality = 0;
+    ID3D11Texture2D *staging = NULL;
+    if (td.Width != s->hw || td.Height != s->hh || FAILED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &staging))) { leave(); return 0; }
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)staging, (ID3D11Resource *)s->tex);
+    D3D11_MAPPED_SUBRESOURCE m;
+    u32 hw = s->hw, hh = s->hh, w = s->width, h = s->height;
+    u8 *out = malloc((size_t)w * h * 4);
+    if (!out || FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &m))) {
+        free(out); ID3D11Texture2D_Release(staging); leave(); return 0;
+    }
+    for (u32 y = 0; y < h; y++)
+        for (u32 x = 0; x < w; x++) {   /* (the texel nearest each of the game's pixels) */
+            u32 sx = (u32)(((u64)x * 2 + 1) * hw / (2ull * w)), sy = (u32)(((u64)y * 2 + 1) * hh / (2ull * h));
+            memcpy(out + ((u64)y * w + x) * 4, (const u8 *)m.pData + (size_t)sy * m.RowPitch + (size_t)sx * 4, 4);
+        }
+    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
+    ID3D11Texture2D_Release(staging);
+    *width = w; *height = h; *pixels = out;
+    leave();
+    return 1;
+}
 
 void d3d11_blit2d(const u32 *regs) {
     if (!enter()) return;

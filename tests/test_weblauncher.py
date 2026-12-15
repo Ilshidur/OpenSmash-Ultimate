@@ -166,8 +166,16 @@ class Settings(unittest.TestCase):
         self.assertEqual((launcher.ini_value(ini, "opensmash", "code"), launcher.ini_value(ini, "opensmash", "server")), ("", ""))
         s = launcher.write_settings(self.root, {"lobby": "lan"})
         self.assertEqual((launcher.first_line(server), launcher.first_line(direct)), ("lan", "on"))
+        s = launcher.write_settings(self.root, {"lobby": "host"})
+        self.assertEqual((launcher.first_line(server), launcher.first_line(direct)), ("host", "on"))
+        s = launcher.write_settings(self.root, {"lobby": "custom", "server": "5ZQ9P-RK1Y8"})
+        self.assertEqual(launcher.first_line(server), "5ZQ9P-RK1Y8")
         s = launcher.write_settings(self.root, {"lobby": "private", "code": "fr1"})
         self.assertEqual((launcher.first_line(server), s["server"], launcher.first_line(direct)), (launcher.PUBLIC_LOBBY + " fr1", "", "off"))
+        s = launcher.write_settings(self.root, {"lobby": "host"})   # (not the private code as the room name)
+        self.assertEqual((launcher.first_line(server), s["code"]), ("host", ""))
+        s = launcher.write_settings(self.root, {"lobby": "private"})   # (the remembered private code comes back)
+        self.assertEqual(s["code"], "fr1")
         os.remove(server)
         self.assertTrue(launcher.ensure_official_line(self.root))
         self.assertEqual(launcher.first_line(server), "auto")
@@ -207,6 +215,7 @@ class Settings(unittest.TestCase):
         pub = launcher.PUBLIC_LOBBY
         for line, lobby, back in (("", "public", "auto"), ("off", "offline", "off"), ("auto", "public", "auto"),
                                   ("na", "public", "auto"), ("eos", "public", "auto"), ("lan", "lan", "lan"), (pub, "public", "auto"),
+                                  ("host", "host", "host"), ("5ZQ9P-RK1Y8", "custom", "5ZQ9P-RK1Y8"), ("host ourroom", "host", "host ourroom"),
                                   (pub + " friends", "private", pub + " friends"), ("auto abc", "private", pub + " abc"),
                                   ("10.0.0.2:39420 abc", "custom", "10.0.0.2:39420 abc")):
             with open(os.path.join(self.root, "online_server.txt"), "w") as f:
@@ -461,6 +470,27 @@ class Server(unittest.TestCase):
     def test_other_host_names_are_refused(self):   # (DNS rebinding)
         self.assertEqual(self.call("GET", "/api/state", host="evil.example:80")[0], 403)
 
+    def test_fighter_icons_from_the_pack(self):
+        """(v0.5.5) /fighter-icon/<folder>.png from the release's zip beside the launcher; none there: 404 (initials)"""
+        import io
+        import zipfile
+        png = bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10]) + b"data"
+        app = launcher.App(self.root, "k3y")
+        self.assertIsNone(app.fighter_icon_png("jack"))
+        self.assertEqual(self.call("GET", "/fighter-icon/jack.png")[0], 404)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("jack/1.png", png)
+            z.writestr("fox/1.png", b"<html>")
+            z.writestr("CREDITS.txt", b"x")
+        with open(os.path.join(self.root, "opensmash-fighter-icons.zip"), "wb") as f:
+            f.write(buf.getvalue())
+        self.app._icons = None   # (read again: the zip is there now)
+        self.assertEqual(self.call("GET", "/fighter-icon/jack.png"), (200, png))
+        for path in ("/fighter-icon/fox.png", "/fighter-icon/nobody.png", "/fighter-icon/..%2Fjack.png", "/fighter-icon/JACK.png"):
+            self.assertEqual(self.call("GET", path)[0], 404, path)
+        self.assertEqual(self.call("GET", "/fighter-icon/jack.png", key=None)[0], 403)   # (the page's key, as everything)
+
     def test_static_files_and_no_way_out(self):
         for path in ("/ui/app.js", "/ui/app.css", "/ui/shared/gamepad.js", "/ui/shared/icon.svg"):
             self.assertEqual(self.call("GET", path)[0], 200, path)
@@ -590,6 +620,27 @@ class LinuxMods(unittest.TestCase):
         win = skyline.link_commands("/t", 4, platform="win32")
         self.assertEqual(len(win), 1)
         self.assertNotIn("--generate-only", win[0])
+
+    def test_plugin_link_on_windows_keeps_the_game_library(self):
+        """A release install's game is ssbu.exe + ssbu_game.dll: Build plugins linked one ~1 GB ssbu.exe without
+        --game-dll and the library went. Now the library is kept - also after such a build (build_commit.txt still
+        names a library) and for a release tag - and a build without one stays a single program."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, {"OPENSMASH_RELEASE_TAG": ""}):
+            build = os.path.join(t, "build")
+            os.makedirs(build)
+            link = lambda: skyline.link_commands(t, 4, platform="win32")[0]
+            self.assertNotIn("--game-dll", link())
+            open(os.path.join(build, "build_commit.txt"), "w").write("commit abc\nexe_at 1\n")
+            self.assertNotIn("--game-dll", link())
+            open(os.path.join(build, "build_commit.txt"), "w").write("commit abc\nlibrary abc\nlibrary_at 5\n")
+            self.assertIn("--game-dll", link())
+            os.remove(os.path.join(build, "build_commit.txt"))
+            open(os.path.join(build, "ssbu_game.dll"), "wb").close()
+            self.assertIn("--game-dll", link())
+            os.remove(os.path.join(build, "ssbu_game.dll"))
+            with mock.patch.dict(os.environ, {"OPENSMASH_RELEASE_TAG": "v0.6.0"}):
+                self.assertIn("--game-dll", link())
 
     def test_this_systems_program_first(self):
         self.assertTrue(skyline.programs("/t", "linux")[0].endswith(os.path.join("build-linux", "ssbu")))

@@ -25,6 +25,7 @@ namespace OpenSmash.Launcher
             ("display.ini", "", "renderer", "auto"),   // (Windows: Vulkan first on AMD, NVIDIA and Intel cards, else Direct3D 11)
             ("display.ini", "", "hide_cursor", "1"),
             ("display.ini", "", "overlay", "1"),
+            ("display.ini", "", "net_ping", "1"),   // (runtime/net_ping.h: the ping in online rollback fights)
             ("display.ini", "", "volume", "100"),
             ("controllers.ini", "general", "keyboard_player", "1"),
             ("controllers.ini", "general", "background", "1"),
@@ -42,7 +43,7 @@ namespace OpenSmash.Launcher
             ["pacing"] = new[] { "clock", "vrr", "display" },
             ["render_scale"] = new[] { "1", "auto", "1.5", "2", "3" },
             ["renderer"] = new[] { "auto", "direct3d11", "vulkan" },
-            ["lobby"] = new[] { "auto", "private", "custom", "lan", "offline" },   // (an older "eos" - Epic Online Services, gone in 0.5.0 - reads as "auto": LineFromLobby)
+            ["lobby"] = new[] { "auto", "private", "custom", "host", "lan", "offline" },   // (an older "eos" - Epic Online Services, gone in 0.5.0 - reads as "auto": LineFromLobby)
             // (our regions only: Europe, North America East, South America. "auto" - the game's default, the closest - is shown as the region
             // it plays on and written only when the player picks one: OpenSmash.Core.OnlineSettings.RegionShown)
             ["region"] = OpenSmash.Core.ServerRegion.All.Select(r => r.Id).ToArray(),
@@ -83,6 +84,7 @@ namespace OpenSmash.Launcher
             string host = words.Length > 0 ? words[0] : "", code = words.Length > 1 ? words[1] : "";
             if (host == "" || host.Equals("off", StringComparison.OrdinalIgnoreCase)) return ("offline", code, "");
             if (host.Equals("lan", StringComparison.OrdinalIgnoreCase)) return ("lan", code, "");
+            if (host.Equals("host", StringComparison.OrdinalIgnoreCase)) return ("host", code, "");
             if (OpenSmash.Core.OfficialLobby.Means(host))
                 return (code == "" ? "auto" : "private", code, "");
             return ("custom", code, host);
@@ -117,6 +119,7 @@ namespace OpenSmash.Launcher
             {
                 "offline" => "off",
                 "lan" => "lan",
+                "host" => code == "" ? "host" : "host " + code,
                 "private" => PublicLobby + " " + (code == "" ? "friends" : code),
                 "custom" => (server == "" ? "127.0.0.1:39420" : server) + (code == "" ? "" : " " + code),
                 _ => "auto",   // (the official lobby, the server region's: runtime/net_relay.c, net_region.c)

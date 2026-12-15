@@ -18,19 +18,31 @@ namespace OpenSmash.Launcher
     // ============================================================================
     static class Theme
     {
-        public static readonly Color Bg      = Color.FromArgb(255, 5, 5, 5);         // --bg
-        public static readonly Color Bg2     = Color.FromArgb(255, 13, 13, 14);      // --bg-2
-        public static readonly Color Bg3     = Color.FromArgb(255, 21, 21, 23);      // --bg-3
-        public static readonly Color Text    = Color.FromArgb(255, 244, 244, 242);   // --fg
-        public static readonly Color Muted   = Color.FromArgb(255, 180, 180, 176);   // --fg-dim
-        public static readonly Color Dim     = Color.FromArgb(255, 138, 138, 134);   // --fg-mute
-        public static readonly Color Accent  = Color.FromArgb(255, 255, 59, 48);     // --red
-        public static readonly Color Accent2 = Color.FromArgb(255, 212, 42, 32);     // darker red
+        public static Color Bg      = Color.FromArgb(255, 5, 5, 5);         // --bg
+        public static Color Bg2     = Color.FromArgb(255, 13, 13, 14);      // --bg-2
+        public static Color Bg3     = Color.FromArgb(255, 21, 21, 23);      // --bg-3
+        public static Color Text    = Color.FromArgb(255, 244, 244, 242);   // --fg
+        public static Color Muted   = Color.FromArgb(255, 180, 180, 176);   // --fg-dim
+        public static Color Dim     = Color.FromArgb(255, 138, 138, 134);   // --fg-mute
+        public static Color Accent  = Color.FromArgb(255, 255, 59, 48);     // --red
+        public static Color Accent2 = Color.FromArgb(255, 212, 42, 32);     // darker red
         public static readonly Color Ready   = Color.FromArgb(255, 61, 255, 138);    // status "up"
         public static readonly Color Bad     = Color.FromArgb(255, 255, 107, 97);    // red, readable as text
         public static readonly Color Warn    = Color.FromArgb(255, 255, 194, 26);    // --amber
         public static readonly Color Info    = Color.FromArgb(255, 59, 224, 255);    // --cyan
         public static readonly Color Line    = Color.FromArgb(36, 255, 255, 255);    // --line
+
+        // Settings > Theme (LauncherForm.Theme.cs): the three colors picked, the shades between them mixed from them as
+        // OpenSmash.Avalonia mixes them (Visuals/LauncherTheme.cs); the site's own shades with its own three colors.
+        public static void SetPalette(Color accent, Color bg, Color text, bool defaults)
+        {
+            Accent = accent; Bg = bg; Text = text;
+            Bg2 = defaults ? Color.FromArgb(255, 13, 13, 14) : Mix(bg, text, .035f);
+            Bg3 = defaults ? Color.FromArgb(255, 21, 21, 23) : Mix(bg, text, .07f);
+            Muted = defaults ? Color.FromArgb(255, 180, 180, 176) : Mix(bg, text, .73f);
+            Dim = defaults ? Color.FromArgb(255, 138, 138, 134) : Mix(bg, text, .55f);
+            Accent2 = defaults ? Color.FromArgb(255, 212, 42, 32) : Mix(accent, bg, .2f);
+        }
 
         // ---------------------------------------------------------------------------
         // Fonts. Anton ships inside the exe (SIL OFL, Assets\Anton-OFL.txt); body and
@@ -38,8 +50,22 @@ namespace OpenSmash.Launcher
         static readonly PrivateFontCollection Embedded = new();
         static readonly FontFamily? Anton = LoadEmbeddedFont("Anton-Regular.ttf");
         static readonly HashSet<string> Installed = new InstalledFontCollection().Families.Select(f => f.Name).ToHashSet();
-        static readonly string BodyFamily = Installed.Contains("Inter") ? "Inter" : "Segoe UI";
-        static readonly string MonoFamily = new[] { "JetBrains Mono", "Cascadia Mono", "Consolas" }.First(n => Installed.Contains(n) || n == "Consolas");
+        static readonly string BodyFamily = Usable("Inter") ? "Inter" : "Segoe UI";
+        static readonly string MonoFamily = new[] { "JetBrains Mono", "Cascadia Mono", "Consolas" }.First(n => Usable(n) || n == "Consolas");
+
+        // A family the font list names is not always one GDI+ can make a Font of: on some PCs "Cascadia Mono" is listed
+        // and new Font then throws "Font 'Cascadia Mono' cannot be found" (launcher reports B347BEA6, on the window and
+        // a background thread). So a family counts only when GDI+ opens it, regular and bold.
+        internal static bool Usable(string name)
+        {
+            if (!Installed.Contains(name)) return false;
+            try
+            {
+                using var family = new FontFamily(name);
+                return family.IsStyleAvailable(FontStyle.Regular) && family.IsStyleAvailable(FontStyle.Bold);
+            }
+            catch (ArgumentException) { return false; }
+        }
 
         static FontFamily? LoadEmbeddedFont(string resource)
         {
@@ -126,10 +152,11 @@ namespace OpenSmash.Launcher
         }
 
         // Paths are long; trim the middle so the drive and the file name both stay visible.
-        public static void DrawPath(Graphics g, string text, Font font, Color color, float x, float y, float w, float h)
+        public static void DrawPath(Graphics g, string text, Font font, Color color, float x, float y, float w, float h,
+            StringAlignment align = StringAlignment.Near)
         {
             if (string.IsNullOrEmpty(text)) return;
-            using var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisPath, FormatFlags = StringFormatFlags.NoWrap };
+            using var sf = new StringFormat { Alignment = align, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisPath, FormatFlags = StringFormatFlags.NoWrap };
             using var b = new SolidBrush(color);
             g.DrawString(text, font, b, new RectangleF(x, y, Math.Max(1, w), Math.Max(1, h)), sf);
         }
@@ -385,7 +412,7 @@ namespace OpenSmash.Launcher
         {
             var glows = new (float Cx, float Cy, float Rx, float Ry, float R, float G, float B, float A)[]
             {
-                (W * 0.70f, H * 0.40f, W * 0.60f * 0.7f, H * 0.50f * 0.7f, 255, 59, 48, 0.16f),
+                (W * 0.70f, H * 0.40f, W * 0.60f * 0.7f, H * 0.50f * 0.7f, Accent.R, Accent.G, Accent.B, 0.16f),   // (the accent's glow: Settings > Theme)
                 (W * 0.10f, H * 1.00f, W * 0.80f * 0.7f, H * 0.60f * 0.7f, 255, 255, 255, 0.06f),
             };
             var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);

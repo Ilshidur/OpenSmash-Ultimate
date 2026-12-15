@@ -12,6 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../runtime/hle_rb_net.h"
+#ifdef _WIN32
+static void rb_setenv(const char *k, const char *v) { char t[128]; snprintf(t, sizeof t, "%s=%s", k, v); _putenv(t); }
+#else
+static void rb_setenv(const char *k, const char *v) { setenv(k, v, 1); }
+#endif
 
 #define FRAMES 4000
 #define TICKS 6000
@@ -166,6 +171,19 @@ int main(int argc, char **argv) {
         if (n != RBN_HELLO_BYTES || !rbn_hello_parse(b, n, &g) || g.player != 1 || g.version != RBN_VERSION || !g.agreed || g.seed != h.seed ||
             g.input_delay != 3 || g.t != h.t || g.echo != h.echo || g.hold != h.hold ||
             rbn_hello_parse(b, n - 1, &g)) { fprintf(stderr, "FAIL: HELLO round trip\n"); return 1; }
+        /* (the ping overlay: how player 1 chose its delay, byte 7; 0 - an older game's - and anything else read as not said) */
+        if (g.delay_how != 0) { fprintf(stderr, "FAIL: a HELLO without a delay's how\n"); return 1; }
+        for (int how = 0; how <= 3; how++) {
+            int want = how <= 2 ? how : 0;
+            h.delay_how = how;
+            n = rbn_hello_build(b, sizeof b, &h);
+            if (n != RBN_HELLO_BYTES || b[7] != want || !rbn_hello_parse(b, n, &g) || g.delay_how != want || g.input_delay != 3) {
+                fprintf(stderr, "FAIL: HELLO delay how %d\n", how); return 1;
+            }
+            b[7] = (uint8_t)(how + 5);
+            if (!rbn_hello_parse(b, n, &g) || g.delay_how != 0) { fprintf(stderr, "FAIL: a HELLO with byte 7 = %d\n", how + 5); return 1; }
+        }
+        h.delay_how = 0;
         /* (Host/Join: a joiner with no number yet, its join id in the seed; the host's answer saying its number) */
         RbnHello j = {-1, RBN_VERSION, 0, 0, 0xfeedfacecafebeefull}, k;
         n = rbn_hello_build(b, sizeof b, &j);
@@ -185,11 +203,29 @@ int main(int argc, char **argv) {
         static const struct { double rtt; int d; } k[] = {{0, 1}, {3, 1}, {14.9, 1}, {15, 2}, {44.9, 2}, {45, 3}, {48, 3}, {74.9, 3}, {75, 4}, {105, 5}, {165, 7}, {900, 8}, {-1, 1}};
         for (unsigned i = 0; i < sizeof k / sizeof *k; i++)
             if (rbn_delay_for_rtt(k[i].rtt) != k[i].d) { fprintf(stderr, "FAIL: delay for %.1f ms is %d, not %d\n", k[i].rtt, rbn_delay_for_rtt(k[i].rtt), k[i].d); return 1; }
-        /* (SSBU_RB_NET=online's: under 15 ms 1; else the one-way trip in frames less two, from 2 to 9) */
+        /* (SSBU_RB_AUTO_DELAY_V2=0, as 0.5.3: under 15 ms 1; else the one-way trip in frames less two, from 2 to 9) */
         static const struct { double rtt; int d; } o[] = {{0, 1}, {14.9, 1}, {15, 2}, {30, 2}, {40, 2}, {50, 2}, {83, 2}, {84, 2}, {100, 2}, {116, 2}, {149, 2}, {150, 3},
                                                           {199, 4}, {200, 4}, {240, 5}, {283, 6}, {300, 7}, {366, 9}, {900, 9}, {-1, 1}};
+        rb_setenv("SSBU_RB_AUTO_DELAY_V2", "0");
         for (unsigned i = 0; i < sizeof o / sizeof *o; i++)
-            if (rbn_online_delay_for_rtt(o[i].rtt) != o[i].d) { fprintf(stderr, "FAIL: online delay for %.1f ms is %d, not %d\n", o[i].rtt, rbn_online_delay_for_rtt(o[i].rtt), o[i].d); return 1; }
+            if (rbn_online_delay_for_rtt(o[i].rtt) != o[i].d) { fprintf(stderr, "FAIL: online delay (V2 off) for %.1f ms is %d, not %d\n", o[i].rtt, rbn_online_delay_for_rtt(o[i].rtt), o[i].d); return 1; }
+        /* (the default, SSBU Arena's Auto V2: ceil(RTT / 2 / 16.67 + 0.25) - 1, from 2 to 9; 1 under 15 ms) */
+        static const struct { double rtt; int d; } v[] = {{0, 1}, {14.9, 1}, {15, 2}, {60, 2}, {91, 2}, {92, 3}, {100, 3}, {125, 3}, {126, 4}, {150, 4}, {158, 4},
+                                                          {159, 5}, {191, 5}, {192, 6}, {200, 6}, {225, 6}, {226, 7}, {258, 7}, {259, 8}, {291, 8}, {292, 9}, {900, 9}, {-1, 1}};
+        rb_setenv("SSBU_RB_AUTO_DELAY_V2", "1");
+        for (unsigned i = 0; i < sizeof v / sizeof *v; i++)
+            if (rbn_online_delay_for_rtt(v[i].rtt) != v[i].d) { fprintf(stderr, "FAIL: online delay (V2) for %.1f ms is %d, not %d\n", v[i].rtt, rbn_online_delay_for_rtt(v[i].rtt), v[i].d); return 1; }
+        /* (0.6.0) Auto v5, SSBU Arena's rule: v4 of the covered round trip (46 ms -> 4, 87 -> 5, 132 -> 6, 144+ -> 7) + the rollback
+         * cost's 0..2 frames, at least 2, at most 7, never under the 0.5.x rule's delay (old) */
+        static const struct { long eff_us; int bump, old, d; } a[] = {{0, 0, 1, 2}, {5000, 0, 1, 2}, {10667, 0, 1, 3}, {46000, 0, 2, 4}, {60000, 0, 2, 4},
+            {87000, 0, 2, 5}, {110000, 0, 3, 5}, {132000, 0, 4, 6}, {144000, 0, 4, 7}, {400000, 0, 7, 7}, {46000, 1, 2, 5}, {46000, 2, 2, 6},
+            {46000, 3, 2, 6}, {132000, 2, 4, 7}, {5000, 2, 1, 4}, {300000, 0, 9, 9}, {270000, 2, 8, 8}, {60000, -1, 2, 4}};
+        for (unsigned i = 0; i < sizeof a / sizeof *a; i++)
+            if (rbn_auto_v5_delay(a[i].eff_us, a[i].bump, a[i].old) != a[i].d) { fprintf(stderr, "FAIL: Auto v5 for %ld us, +%d, 0.5.x %d is %d, not %d\n", a[i].eff_us, a[i].bump, a[i].old, rbn_auto_v5_delay(a[i].eff_us, a[i].bump, a[i].old), a[i].d); return 1; }
+        for (double rtt = 0; rtt <= 600; rtt += 0.5) {   /* (v5 never under the 0.5.x rule, for a steady ping: eff = the round trip) */
+            int old = rbn_online_delay_for_rtt(rtt), d = rbn_auto_v5_delay((long)(rtt * 1000), 0, old);
+            if (d < old || d < 2 || (d > 7 && d != old)) { fprintf(stderr, "FAIL: Auto v5 at %.1f ms: %d against the 0.5.x rule's %d\n", rtt, d, old); return 1; }
+        }
     }
     {   /* CHOICE: built and parsed back the same */
         RbnChoice c = {0, 3, 1, 1, 0xc100000000123456ull, {0}}, d;

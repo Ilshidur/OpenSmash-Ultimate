@@ -223,6 +223,16 @@ def link_map(out):
     return []
 
 
+def write_response_file(rsp, paths, encoding="utf-8"):
+    """The response file clang-cl (and llvm-lib) reads its object list from: one quoted path a line, in UTF-8,
+    which is how LLVM reads a response file without a byte order mark. (F2B74FAB: written in the ANSI code page,
+    a folder with a German or Japanese letter - cp1252's or cp932's bytes, not UTF-8 - made clang-cl stop with
+    "unable to execute command: No mapping for the Unicode character exists in the target multi-byte code page";
+    with a letter that code page lacks, Python itself stopped with UnicodeEncodeError.)"""
+    with open(rsp, "w", encoding=encoding) as f:
+        f.write("\n".join(f'"{p}"' for p in paths))
+
+
 def link_command(rsp, exe, options=(), libs=()):
     """clang-cl's command that links the objects listed in the response file `rsp` into `exe`, with
     SYSTEM_LIBS and `libs`; `options` go to the linker. (build_game.py's compiler check links its
@@ -295,8 +305,7 @@ def link(objs, exe, options=()):
     rsp = exe + ".rsp"
     res = manifest_res(exe[:-4] + ".res")
     for inputs in ([*objs, res], objs):   # (a linker that takes no .res still links: without the manifest)
-        with open(rsp, "w") as f:
-            f.write("\n".join(f'"{o}"' for o in inputs))
+        write_response_file(rsp, inputs)
         r = subprocess.run(link_command(rsp, exe, ["/HIGHENTROPYVA:NO", "/MANIFEST:NO", "/OPT:REF", "/OPT:NOICF",
                                                    *link_map(exe), *options], EXTRA_LIBS),
                            capture_output=True, text=True)
@@ -308,8 +317,19 @@ def link(objs, exe, options=()):
     if r.returncode:
         lines = (r.stdout + r.stderr).splitlines()
         errors = [l for l in lines if "error" in l.lower()] or lines   # (the third-party libraries' CRT warnings drown them)
-        raise RuntimeError("link failed\n" + "\n".join(errors)[:4000])
+        raise RuntimeError("link failed\n" + "\n".join(errors)[:4000] + _damaged_note(r.stdout + r.stderr, objs))
     return exe
+
+
+def _damaged_note(output, objs):
+    """After a failed link: the damaged objects removed (tools/objcheck.py), so the next build compiles them again;
+    the line that says so, or ""."""
+    import objcheck
+    try:
+        note = objcheck.remove(objcheck.damaged(output, objs))
+    except Exception as e:   # (never in the way of the link's own error)
+        return f"\n(the objects could not be checked for damage: {e})"
+    return "\n" + note if note else ""
 
 
 def library_command(rsp, dll):
@@ -324,11 +344,10 @@ def library_command(rsp, dll):
 def link_library(objs, dll):
     """Link objects into a DLL (library_command)."""
     rsp = dll + ".rsp"
-    with open(rsp, "w") as f:
-        f.write("\n".join(f'"{o}"' for o in objs))
+    write_response_file(rsp, objs)
     r = subprocess.run(library_command(rsp, dll), capture_output=True, text=True)
     if r.returncode:
         lines = (r.stdout + r.stderr).splitlines()
         errors = [l for l in lines if "error" in l.lower()] or lines
-        raise RuntimeError("the game library's link failed\n" + "\n".join(errors)[:4000])
+        raise RuntimeError("the game library's link failed\n" + "\n".join(errors)[:4000] + _damaged_note(r.stdout + r.stderr, objs))
     return dll

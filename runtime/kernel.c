@@ -22,12 +22,14 @@
 #include "kernel_watch.h"   /* (the write watch shared with the rollback ring) */
 #include "fight_test.h"   /* (SSBU_FIXED_SEED) */
 #include "sleep.h"   /* (svcSleepThread) */
+#include "rb_dcdefer.h"   /* (SSBU_RB_DCDEFER's page bits) */
 
 #ifdef __linux__
 #include <sys/resource.h>   /* (RLIMIT_NICE: see "priorities and cores") */
 #include <unistd.h>         /* (geteuid) */
 #endif
 #undef R_OK   /* (unistd.h's access() flag: here R_OK is the kernel's result code, below) */
+void perf_session_clean_exit(void);   /* (debug_perf_session.c: svcExitProcess is a clean end) */
 
 #ifdef __APPLE__
 void rt_upnp_remove(void);   /* (linux/upnp.c: the netplay relay's port mapping, if it made one) */
@@ -611,15 +613,33 @@ int kernel_rb_wanted;   /* (hle_rb_core.c, before its first kernel_rb_switch: di
  * with a lobby or a room, net.h's net_rollback_default - and SSBU_RB not set; SSBU_RB=0 or online_rollback.txt "off"
  * leave it off. Offline nothing changes: no write watch, no savestates) */
 int kernel_rb_online;
+/* Whether this system's game may turn rollback netplay on by itself (the Online setting, --online's default, run-ahead):
+ * Windows yes; Linux only with SSBU_RB_LINUX=1 (0.6.1), as up to 0.5.9. 0.6.0 turned it on there with the Online setting
+ * (PR #737), and the first rollback of a Linux player's first online fight crashed - a guest thread in thread_on_scratch's
+ * wait, hle_rb_state.c (CRASH_060_START_1412.md). SSBU_RB=1 turns it on anywhere, as before. The settings menu's Online >
+ * Rollback netcode says so (gpu_menu.c). macOS: no (its program has the rollback stand-ins). */
+int kernel_rb_auto_allowed(void) {
+#if defined(_WIN32)
+    return 1;
+#elif defined(__linux__)
+    const char *l = getenv("SSBU_RB_LINUX");
+    return l && *l && *l != '0';
+#else
+    return 0;
+#endif
+}
 int kernel_rb_switch(void) {
     const char *v = getenv("SSBU_RB");
     if (v && *v && *v != '0') return 1;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
+    if (!kernel_rb_auto_allowed()) return 0;   /* (Linux without SSBU_RB_LINUX=1: the game's own netcode, as in 0.5.9) */
+    /* (Linux too: the launcher/Online setting and --online's rollback-by-default need the savestates and
+     * the write watch, as run-ahead does) */
     if (kernel_rb_wanted || kernel_rb_online) return 1;
     v = getenv("SSBU_RUNAHEAD");   /* (run-ahead needs the savestates) */
     return v && atoi(v) > 0;
 #else
-    return 0;
+    return 0;   /* (macOS' arm64 program has the rollback stand-ins: hle_rb_core.c) */
 #endif
 }
 
@@ -737,6 +757,8 @@ void kernel_map_status(void) {
     if (map_guard) fprintf(stderr, "; %llu sources made inaccessible while mapped (SSBU_MAP_GUARD)", maps_guarded);
     fprintf(stderr, "\n");
     LeaveCriticalSection(&klock);
+    void kernel_dcd_status(void);
+    kernel_dcd_status();
 }
 
 /* (rollback build, M3) The guest ranges committed or decommitted since hle_rb_state.c last
@@ -773,7 +795,9 @@ void kernel_mem_event(char kind, u64 addr, u64 size) {
 }
 static const char *mem_event_name(char k) {
     return k == 'C' ? "committed" : k == 'D' ? "decommitted (UnmapPhysicalMemory)" : k == 'U' ? "unmapped (UnmapMemory)" :
-           k == 'L' ? "pages decommitted by a rollback load, within" : k == 'R' ? "pages recommitted by a rollback load, within" : "?";
+           k == 'L' ? "pages decommitted by a rollback load, within" : k == 'R' ? "pages recommitted by a rollback load, within" :
+           k == 'K' ? "given back (UnmapPhysicalMemory), KEPT COMMITTED (SSBU_RB_DCDEFER in a rollback fight, SSBU_DCDEFER_ALL outside)" :
+           k == 'M' ? "pages a rollback load gave back, KEPT COMMITTED (SSBU_RB_DCDEFER), within" : "?";
 }
 /* (host.c, a crash's report) What the kernel's map and Windows say about guest address g, and the recent changes near it.
  * 0, nothing said: g is in none of the guest's reservations (a host pointer, 0xffff...: the report says so). */
@@ -828,6 +852,202 @@ static void *commit(u64 at, u64 size, const char *what) {
     void *p = VirtualAlloc(G2H(at), size, MEM_COMMIT, PAGE_READWRITE);
     if (!p) rt_fatal("kernel: cannot commit %llu KiB at %#llx for %s (error %lu)", size >> 10, at, what, (unsigned long)GetLastError());
     return p;
+}
+
+/* ---- (0.5.4) SSBU_RB_DCDEFER: memory the game gives back, kept committed during a rollback fight ----
+ * Crash reports of 0.5.1 and 0.5.2 (online matches): a thread that a rollback load does not put back - the gpu
+ * thread copying a binding, a task worker - read guest memory that was "reserved, not committed": given back
+ * with svc UnmapPhysicalMemory by the game (jemalloc's purge, from whatever thread frees), or decommitted by a
+ * rollback load because the loaded state had not committed it yet. SSBU Arena 0.2.77 (SSBU_RB_DCDEFER) keeps
+ * such pages committed for the length of a rollback match; this is the same idea on this kernel and its ring.
+ * While a rollback fight is on (kernel_rb_defer_fight, hle_rb_core.c), an UnmapPhysicalMemory of the alias area
+ * does all it did (the GPU's queue and the renderer told, the ring told, the region gone from the memory map) but
+ * leaves the pages committed with their bytes; a rollback load that would decommit a page the loaded state did
+ * not have (hle_rb_state.c) keeps it the same way. Two bits a page: KEPT (given back, still committed) and ZERO
+ * (given back in this fight). A MapPhysicalMemory clears the ZERO pages it maps anew (not in a region of the
+ * memory map before it), as a fresh commit is zero pages - also after a load brought back a frame from before an
+ * earlier clear, which is why ZERO stays for the whole fight. At the fight's end the KEPT pages the game has not
+ * taken again are decommitted for real (SSBU_RB_DCDEFER=2: kept until the game takes them again). The guest sees
+ * what it saw before: the region gone from its map, zeros when it maps the range again. Outside a rollback fight,
+ * outside the alias area or unaligned: decommitted at once, as before. SSBU_RB_DCDEFER=0: off (as 0.5.3). */
+static int dcd_mode = -1;
+static volatile int dcd_fight;
+static DcDefer dcd = {.lo = ~0ull};   /* (the bits: rb_dcdefer.h) */
+static SRWLOCK dcd_lock = SRWLOCK_INIT;
+#define DCD_PAGES (ALIAS_SIZE >> 12)
+static int dcd_mode_now(void) {
+    if (dcd_mode < 0) { const char *e = getenv("SSBU_RB_DCDEFER"); dcd_mode = e && *e ? atoi(e) : 1; if (dcd_mode < 0 || dcd_mode > 2) dcd_mode = 1; }
+    return dcd_mode;
+}
+/* The alias pages [*i0, *i1) of [at, at + size), whole pages of the alias area only. */
+static int dcd_pages_of(u64 at, u64 size, u64 *i0, u64 *i1) {
+    if (!size || (at & 0xFFF) || (size & 0xFFF) || at < ALIAS_BASE || at >= ALIAS_BASE + ALIAS_SIZE || size > ALIAS_BASE + ALIAS_SIZE - at) return 0;
+    *i0 = (at - ALIAS_BASE) >> 12; *i1 = *i0 + (size >> 12);
+    return 1;
+}
+static int dcd_maps(void) {   /* (made on the first page kept: 2 MiB of address space each, pages committed as touched) */
+    if (!dcd.kept) dcd.kept = VirtualAlloc(NULL, DCD_PAGES / 8, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!dcd.zero) dcd.zero = VirtualAlloc(NULL, DCD_PAGES / 8, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    return dcd.kept && dcd.zero;
+}
+/* ---- (0.5.5) SSBU_DCDEFER_ALL: memory the game gives back, kept committed outside rollback fights too ----
+ * The top crash family of 0.5.3 / 0.5.4 (28-30/11: 21 reports, 14 PCs, all offline: training, local matches): the
+ * plugin ml_combo_fx calls the game's WorkModule set_int (main+0x4e4620) with an index far past the array
+ * (0xcc01), so the game writes 0x66008 bytes past it - into heap pages it had given back (UnmapPhysicalMemory)
+ * 6-145 s before: "reserved, not committed", a crash. On the console the stray write most likely lands in memory
+ * still mapped and goes unnoticed. 6 more reports of other families read or wrote such pages. With this on (default
+ * 1), a give-back outside a rollback fight keeps the pages committed with their bytes, as SSBU_RB_DCDEFER does in a
+ * fight: the guest's view is the same (the region gone from its map, zeros when it maps the range again: the ZERO
+ * bit, cleared by dcd_taken), only a stray access no longer faults. At most SSBU_DCDEFER_ALL_MB (default 256) are kept
+ * this way; past that, decommitted at once as before. The rollback's savestates see committed pages as the game's:
+ * the first save of a fight or of its set-up (rb_save -> kernel_dcd_hold(1)) first decommits for real what was kept
+ * outside, and nothing more is kept that way until the fight ends (kernel_dcd_hold(0)) - in a fight with savestates
+ * only SSBU_RB_DCDEFER's own rules apply, as in 0.5.4. SSBU_DCDEFER_ALL=0: off (as 0.5.4); SSBU_RB_DCDEFER=0: all off. */
+static int dcd_all = -1;
+static long long dcd_all_cap;   /* (pages) */
+volatile int dcd_held_flag;   /* (savestates in use: a fight or its set-up, kernel_dcd_hold; read by rb_save) */
+#define dcd_held dcd_held_flag
+static long long dcd_out_calls, dcd_out_pages, dcd_out_capped, dcd_out_released;
+/* (the status lines, never reset; dcd_lock) give-backs kept outside a fight and their pages, past the cap; pages cleared
+ * when mapped again, in how many runs, and the time it took (under the kernel's lock) */
+static long long dcd_st_maps, dcd_st_map_pages, dcd_st_unmaps, dcd_st_unmap_pages;   /* (klock) */
+static long long dcd_st_kept, dcd_st_kept_pages, dcd_st_capped, dcd_st_cleared, dcd_st_clear_runs, dcd_st_clear_ns;
+static int dcd_all_now(void) {
+    if (dcd_all < 0) {
+        const char *e = getenv("SSBU_DCDEFER_ALL"), *m = getenv("SSBU_DCDEFER_ALL_MB");
+        long long mb = m && *m ? atoll(m) : 256;
+        if (mb < 0) mb = 0;
+        dcd_all_cap = mb << 8;
+        dcd_all = !(e && *e == '0');
+    }
+    return dcd_all;
+}
+/* (svc UnmapPhysicalMemory, klock held) 1: [at, at + size) is kept committed (the caller does not decommit it) */
+static int dcd_keep(u64 at, u64 size) {
+    u64 i0, i1;
+    int fight = dcd_fight;
+    if ((!fight && (dcd_held || !dcd_all_now())) || dcd_mode_now() <= 0 || !dcd_pages_of(at, size, &i0, &i1)) return 0;
+    AcquireSRWLockExclusive(&dcd_lock);
+    fight = dcd_fight;
+    int ok = dcd_keep_policy(dcd_mode, fight, dcd_all, dcd_held, dcd.now, (long long)(i1 - i0), dcd_all_cap) && dcd_maps();
+    if (ok) {
+        dcd_mark(&dcd, i0, i1);
+        if (fight) { dcd.calls++; dcd.pages += (long long)(i1 - i0); }
+        else { dcd_out_calls++; dcd_out_pages += (long long)(i1 - i0); dcd_st_kept++; dcd_st_kept_pages += (long long)(i1 - i0); }
+    } else if (!fight && !dcd_held) { dcd_out_capped++; dcd_st_capped++; }
+    ReleaseSRWLockExclusive(&dcd_lock);
+    if (ok && !fight) {
+        static volatile LONG said;
+        if (!InterlockedExchange(&said, 1))
+            fprintf(stderr, "[kernel] memory the game gives back is kept committed outside rollback fights too (SSBU_DCDEFER_ALL=1, "
+                            "at most %lld MB; 0: decommitted at once as 0.5.4): a stray access to it no longer crashes\n", dcd_all_cap >> 8);
+    }
+    return ok;
+}
+/* (the status lines) what SSBU_RB_DCDEFER / SSBU_DCDEFER_ALL kept and cleared so far */
+void kernel_dcd_status(void) {
+    AcquireSRWLockShared(&dcd_lock);
+    long long kept = dcd_st_kept, kp = dcd_st_kept_pages, capped = dcd_st_capped, cl = dcd_st_cleared, runs = dcd_st_clear_runs, ns = dcd_st_clear_ns, now = dcd.now;
+    ReleaseSRWLockShared(&dcd_lock);
+    fprintf(stderr, "[status] physical memory: %lld maps (%.1f MB), %lld give-backs (%.1f MB)\n", dcd_st_maps, dcd_st_map_pages / 256.0, dcd_st_unmaps, dcd_st_unmap_pages / 256.0);
+    if (!kept && !capped && !cl) return;
+    fprintf(stderr, "[status] memory given back: %lld give-backs kept committed outside fights (%.1f MB), %lld past the cap; "
+                    "%lld pages cleared when mapped again (%lld runs, %.1f ms); %.1f MB kept now\n",
+            kept, kp * 4096.0 / 1048576.0, capped, cl, runs, ns / 1e6, now * 4096.0 / 1048576.0);
+}
+/* (svc UnmapPhysicalMemory, decommitted for real) its pages are not kept any more */
+static void dcd_forget(u64 at, u64 size) {
+    u64 i0, i1;
+    if (!dcd.kept || !dcd_pages_of(at, size, &i0, &i1)) return;
+    AcquireSRWLockExclusive(&dcd_lock);
+    dcd_unmark(&dcd, i0, i1);
+    ReleaseSRWLockExclusive(&dcd_lock);
+}
+/* (klock held) Is alias page i in a region of the memory map? */
+static int dcd_mapped(uint64_t i, void *ctx) {
+    (void)ctx;
+    u64 a = ALIAS_BASE + (i << 12);
+    u32 lo = 0, hi = region_count;
+    while (lo < hi) { u32 m = (lo + hi) / 2; if (regions[m].base <= a) lo = m + 1; else hi = m; }
+    return lo && a < regions[lo - 1].base + regions[lo - 1].size;
+}
+static void dcd_clear(uint64_t i, uint64_t j, void *ctx) { (void)ctx; memset(G2H(ALIAS_BASE + (i << 12)), 0, (size_t)((j - i) << 12)); }
+/* (svc MapPhysicalMemory, after the commit and before the region is added; klock held) The pages given back in
+ * this fight that it maps anew are cleared: zeros, as a fresh commit. A plain write, which the write watch and
+ * the state map see as any other (the commit's rb_mem_note has the ring take the range whole anyway). */
+static void dcd_taken(u64 at, u64 size) {
+    u64 i0, i1;
+    if (!dcd.zero || !dcd_pages_of(at, size, &i0, &i1)) return;
+    AcquireSRWLockExclusive(&dcd_lock);
+    long long z = dcd.zeroed, r = dcd.zero_calls;
+    u64 t0 = now_ns();
+    dcd_take(&dcd, i0, i1, dcd_fight, dcd_mapped, dcd_clear, NULL);
+    if (dcd.zeroed != z) { dcd_st_cleared += dcd.zeroed - z; dcd_st_clear_runs += dcd.zero_calls - r; dcd_st_clear_ns += (long long)(now_ns() - t0); }
+    ReleaseSRWLockExclusive(&dcd_lock);
+}
+/* (hle_rb_state.c: a rollback load is about to decommit page p, which the loaded state did not have) 1: kept
+ * committed instead (the caller leaves it as it is). The guest threads are held: no system call runs meanwhile. */
+int kernel_rb_keep_page(void *p) {
+    u64 i0, i1;
+    if (!dcd_fight || dcd_mode_now() <= 0 || !dcd_pages_of(H2G(p), 0x1000, &i0, &i1)) return 0;
+    AcquireSRWLockExclusive(&dcd_lock);
+    int ok = dcd_fight && dcd_maps();
+    if (ok) { dcd_mark(&dcd, i0, i1); dcd.load_pages++; }
+    ReleaseSRWLockExclusive(&dcd_lock);
+    return ok;
+}
+static void dcd_release(uint64_t i, uint64_t j, void *ctx) {   /* (the fight's end: as UnmapPhysicalMemory would have) */
+    (void)ctx;
+    u64 at = ALIAS_BASE + (i << 12), size = (j - i) << 12;
+    gpu_memory_unmapping(at, size);
+    watch_decommitting(at, size);
+    rb_mem_note(at, size);
+    kernel_mem_event('D', at, size);
+    VirtualFree(G2H(at), size, MEM_DECOMMIT);
+}
+/* (hle_rb_state.c rb_save, a save while not held: a fight's or its set-up's first; hle_rb_core.c, a fight's end) on: the
+ * pages SSBU_DCDEFER_ALL kept outside a fight that the game has not taken again are decommitted for real now, as
+ * UnmapPhysicalMemory would have, before the savestate sees them; and no more are kept outside a fight until off. */
+void kernel_dcd_hold(int on) {
+    if (!on) { dcd_held = 0; return; }
+    if (dcd_held) return;
+    dcd_held = 1;
+    if (!dcd.kept || dcd_fight) return;   /* (in a rollback fight: its own rules, kernel_rb_defer_fight) */
+    u64 t0 = now_ns();
+    EnterCriticalSection(&klock);   /* (no MapPhysicalMemory / UnmapPhysicalMemory meanwhile) */
+    AcquireSRWLockExclusive(&dcd_lock);
+    long long freed = dcd_fight ? 0 : dcd_end(&dcd, 1, dcd_mapped, dcd_release, NULL);
+    long long calls = dcd_out_calls, pages = dcd_out_pages, capped = dcd_out_capped;
+    dcd_out_released += freed;
+    dcd_out_calls = dcd_out_pages = dcd_out_capped = 0;
+    ReleaseSRWLockExclusive(&dcd_lock);
+    LeaveCriticalSection(&klock);
+    if (calls || freed || capped)
+        fprintf(stderr, "[kernel] savestates in use: memory kept committed outside a fight (SSBU_DCDEFER_ALL) decommitted now: %.1f MB in %.1f ms "
+                        "(since the last time: %lld give-backs kept, %.1f MB; %lld past the cap, decommitted at once)\n",
+                freed * 4096.0 / 1048576.0, (now_ns() - t0) / 1e6, calls, pages * 4096.0 / 1048576.0, capped);
+}
+/* (hle_rb_core.c, at a rollback fight's start (1) and end (0), on the main thread) At the end the kept pages the
+ * game has not taken again are decommitted for real, as UnmapPhysicalMemory would have (=2: left for the game). */
+void kernel_rb_defer_fight(int on) {
+    if (dcd_mode_now() <= 0) return;
+    if (on) { if (!dcd_fight) kernel_dcd_hold(1); dcd_fight = 1; return; }   /* (what SSBU_DCDEFER_ALL kept before: let go first) */
+    if (!dcd_fight) return;
+    EnterCriticalSection(&klock);   /* (no MapPhysicalMemory / UnmapPhysicalMemory meanwhile) */
+    AcquireSRWLockExclusive(&dcd_lock);
+    dcd_fight = 0;
+    long long freed = dcd.kept ? dcd_end(&dcd, dcd_mode, dcd_mapped, dcd_release, NULL) : 0;
+    DcDefer s = dcd;
+    dcd.calls = dcd.pages = dcd.load_pages = dcd.zeroed = dcd.zero_calls = 0;
+    dcd.peak = dcd.now;
+    ReleaseSRWLockExclusive(&dcd_lock);
+    LeaveCriticalSection(&klock);
+    if (!s.calls && !s.load_pages && !s.zeroed && !freed) return;
+    fprintf(stderr, "[rb] memory the game gave back in the fight kept committed (SSBU_RB_DCDEFER=%d): %lld give-backs, %.1f MB, "
+                    "and %lld pages a load would have decommitted; at most %.1f MB at once; %lld pages cleared when mapped again "
+                    "(%lld times); decommitted now %.1f MB%s\n",
+            dcd_mode, s.calls, s.pages * 4096.0 / 1048576.0, s.load_pages, s.peak * 4096.0 / 1048576.0, s.zeroed, s.zero_calls,
+            freed * 4096.0 / 1048576.0, dcd_mode == 2 ? " (=2: the rest stays until the game maps it)" : "");
 }
 
 /* ---- thread lifetime ---------------------------------------------------------------
@@ -1267,9 +1487,9 @@ static void system_call(Cpu *c, u32 n) {
             rt_fatal("the guest aborted on result %#x (module %u, description %u)", ld32(x[1]), ld32(x[1]) & 0x1FF, (ld32(x[1]) >> 9) & 0x1FFF);
         rt_fatal("the guest called svcBreak (reason %#llx, info %#llx, size %#llx)", x[0], x[1], x[2]);
 #ifdef __APPLE__   /* (not exit(): atexit handlers and C++ destructors under the threads still running - Metal's, AppKit's - can crash on the way out) */
-    case 0x07: fprintf(stderr, "guest process exited\n"); rt_upnp_remove(); ExitProcess(0);
+    case 0x07: fprintf(stderr, "guest process exited\n"); perf_session_clean_exit(); rt_upnp_remove(); ExitProcess(0);
 #else
-    case 0x07: fprintf(stderr, "guest process exited\n"); exit(0);
+    case 0x07: fprintf(stderr, "guest process exited\n"); perf_session_clean_exit(); exit(0);
 #endif
     case 0x0A: exit_thread(me);
     case 0x1F: {   /* ConnectToNamedPort(name) -> session handle */
@@ -1459,18 +1679,23 @@ static void system_call(Cpu *c, u32 n) {
     }
     case 0x2C:     /* MapPhysicalMemory(address, size): back part of the alias area with memory */
         commit(x[0], x[1], "physical memory");
+        dcd_st_maps++; dcd_st_map_pages += (long long)(x[1] >> 12);
+        dcd_taken(x[0], x[1]);   /* (SSBU_RB_DCDEFER: pages given back and kept committed are zeros again, as a fresh commit) */
         kernel_add_region(x[0], x[1], GM_HEAP, 3);
         x[0] = R_OK;
         break;
-    case 0x2D:     /* UnmapPhysicalMemory(address, size) */
+    case 0x2D: {   /* UnmapPhysicalMemory(address, size) */
+        int kept = dcd_keep(x[0], x[1]);   /* (SSBU_RB_DCDEFER: in a rollback fight, left committed until it ends) */
+        dcd_st_unmaps++; dcd_st_unmap_pages += (long long)(x[1] >> 12);
         gpu_memory_unmapping(x[0], x[1]);   /* (queued GPU work and the renderer may read it) */
         watch_decommitting(x[0], x[1]);
         rb_mem_note(x[0], x[1]);
-        kernel_mem_event('D', x[0], x[1]);
-        VirtualFree(G2H(x[0]), x[1], MEM_DECOMMIT);
+        kernel_mem_event(kept ? 'K' : 'D', x[0], x[1]);
+        if (!kept) { dcd_forget(x[0], x[1]); VirtualFree(G2H(x[0]), x[1], MEM_DECOMMIT); }
         unmap_range(x[0], x[1]);
         x[0] = R_OK;
         break;
+    }
     case 0x34: x[0] = wait_for_address(c, x[0], (u32)x[1], (i32)x[2], (i64)x[3]); break;
     case 0x35: x[0] = signal_to_address(x[0], (u32)x[1], (i32)x[2], (i32)x[3]); break;
     case 0x15: {   /* CreateTransferMemory(address, size, permission) -> handle: lent memory stays where it is */
@@ -1890,11 +2115,120 @@ volatile LONG rt_refresh_mult = 1;
 volatile u64 rb_vtick;
 static __declspec(thread) u64 tick_gen, tick_reads;
 static u64 real_ticks(void) { return rt_clock_ns() * 12 / 625; }   /* (19.2 MHz) */
+/* (0.5.5) SSBU_RB_CLOCK_STALL=<ms> (default 100; 0: off, as 0.5.4): the fixed clock runs for the other threads while the
+ * main thread is stuck in a kernel wait in the middle of a frame. 0.5.4's top freeze family (28-30/11: 13 reports, 11
+ * PCs, both games of a match): a DLC fighter's Final Smash movie (H.264) in an online rollback fight. The main thread
+ * asks the movie decoder (subsdk0's MediaCodec getOutputFormat, an AMessage posted and its answer awaited) and waits in
+ * the kernel; the decoder's own threads wait for times on the system tick (ALooper's delayed messages), which in a
+ * fight moves only at the main thread's safe point and by a tick per read: it never gets there, and the game froze for
+ * good (reproduced offline with run-ahead's savestates and Sephiroth's Final Smash; with SSBU_RB_CLOCK=0 it plays).
+ * SSBU_RB_CLOCK_STALL_MOVIE=<ms> (default 20, at most the other): the bound while the video engines had a job in the last
+ * 2 s (a movie plays: each of its frames waits so, 100 ms would slow it down five times).
+ * Once the main thread has been in a kernel wait with no safe point for this long, a read from another thread gets the
+ * real time that went by past the bound on top of the fixed clock; the next safe point adds the most handed out so to
+ * the fixed clock (rb_stall_add), so no thread sees it step back. The main thread's own reads, and every read while the
+ * main thread runs or waits at a safe point (for the network too), are as before: only a frame that stood still that
+ * long reads differently, and it was frozen before. */
+static int clock_stall_ms = -1, clock_stall_movie_ms = 20;
+volatile u64 host1x_last_ns;   /* (gpu_host1x.c sets it: when the video engines last had a job; defined here, as the kernel's
+                                 * test harnesses link kernel.c without gpu_host1x.c) */
+static volatile u64 rb_sp_ns;                  /* (rt_clock_ns at the last fight safe point, rb_clock_frame) */
+static volatile DWORD rb_sp_tid;               /* (the main thread's host thread: rb_clock_frame runs on it) */
+static volatile LONG64 rb_stall_lead;          /* (ticks: the most handed out past the fixed clock in this stall) */
+static u64 rb_stall_add;                       /* (ticks added to the fixed clock by the stalls so far, this fight) */
+static long long rb_stalls, rb_stall_ticks_all;
+/* (0.5.5) SSBU_RB_CLOCK_STALL_SYNC=1 (default; 0: as fix/rb-clock-stall above): the stall's time is not kept. With it kept,
+ * rb_stall_add - real time, so a different amount on each PC and on each run - went into every later read of the clock,
+ * the main thread's too, and it is not in the savestate: a relay pair (Sephiroth vs Sephiroth, the Final Smash's H.264
+ * movie) went apart ~7 s into the movie, at the logic frame where one game's cinematic ended and the other's had not, and
+ * the resyncs to it failed (a load put rb_vtick back but not rb_stall_add). Now a stall past the bound gives the other
+ * threads the real time past it only up to 7/8 of a frame (rb_stall_cap), and nothing is kept: the next safe point moves
+ * the clock by its frame as always, so every thread's clock is again the same function of the logic frame on both PCs
+ * (the movie's threads get at most a frame of time a frame: the movie keeps the logic frames' pace). Only if the main
+ * thread still waits SSBU_RB_CLOCK_STALL ms after the cap was reached does the old rule come in for the time past that
+ * (kept, so no freeze; logged, as the games can then go apart). */
+static int clock_stall_sync = 1;
+/* (0.5.5, part of SYNC; SSBU_RB_CLOCK_MOVIE_REAL=0: off alone) While a movie plays (the video engines had a job in the
+ * last 2 s, looked at once a frame at the safe point) the other threads read real time, continued from the fixed clock
+ * and never below it; the main thread keeps the fixed clock. A Final Smash cinematic's fighter status ends on its own
+ * frame count once the movie is over: with the movie on real time (as with SSBU_RB_CLOCK=0, which stayed in sync) it is
+ * over before that count on both games, so the status ends on the same logic frame. With the movie on the fixed clock
+ * (one frame of clock a logic frame at most, less whenever the decoder waits) it ran past the count and its real end -
+ * another logic frame on each PC - ended the status. After the movie, the other threads never read less than the most
+ * they were given (rb_movie_hi) until the fixed clock is past it. */
+static int clock_movie_real = 1;
+static volatile int rb_movie_on;               /* (a movie plays: the other threads on real time) */
+static volatile i64 rb_movie_off;              /* (real_ticks() + this = their clock, set when it starts) */
+static volatile LONG64 rb_movie_hi;            /* (the most they read meanwhile) */
+static long long rb_movies;
+static volatile u64 rb_movie_wanted_ns;        /* (kernel_rb_movie_now: a movie is being prepared - as a video engine job then) */
+static void movie_begin(void) {   /* (the other threads on real time from now on, continued from the fixed clock) */
+    u64 at = rb_vtick + rb_stall_add, hi = (u64)rb_movie_hi;
+    if (hi > at) at = hi;
+    rb_movie_off = (i64)(at - real_ticks());
+    if (!rb_movie_hi) rb_movie_hi = (LONG64)at;
+    MemoryBarrier();
+    rb_movie_on = 1; rb_movies++;
+    if (rb_movies <= 3 || !(rb_movies & (rb_movies - 1)))
+        fprintf(stderr, "[rb] fixed clock: a movie plays (the video engines have work): the other threads read real time from here, the main "
+                        "thread the fixed clock (SSBU_RB_CLOCK_MOVIE_REAL; %lld movies)\n", rb_movies);
+}
+static volatile LONG64 rb_stall_inframe;       /* (SYNC: ticks, the most handed out in this frame's stall, not kept) */
+static long long rb_stalls_inframe, rb_stall_inframe_all;
+static int clock_stall_now(void) {
+    if (clock_stall_ms < 0) {
+        const char *e = getenv("SSBU_RB_CLOCK_STALL"), *m = getenv("SSBU_RB_CLOCK_STALL_MOVIE"), *y = getenv("SSBU_RB_CLOCK_STALL_SYNC");
+        clock_stall_ms = e && *e ? atoi(e) : 100; if (clock_stall_ms < 0) clock_stall_ms = 0;
+        if (m && *m) clock_stall_movie_ms = atoi(m);
+        if (clock_stall_movie_ms <= 0 || clock_stall_movie_ms > clock_stall_ms) clock_stall_movie_ms = clock_stall_ms;
+        clock_stall_sync = !(y && *y == '0');
+        { const char *r = getenv("SSBU_RB_CLOCK_MOVIE_REAL"); clock_movie_real = clock_stall_sync && !(r && *r == '0'); }
+    }
+    return clock_stall_ms;
+}
+static LONG64 rb_stall_cap(void) { LONG m = rt_refresh_mult; return (LONG64)(320000 / (m > 1 ? (u64)m : 1)) * 7 / 8; }   /* (SYNC: 7/8 of a pass) */
+static void rb_stall_max(volatile LONG64 *at, LONG64 lead) {
+    LONG64 was;
+    while ((was = *at) < lead && InterlockedCompareExchange64(at, lead, was) != was) {}
+}
 u64 rt_ticks(void) {
     if (!rb_clock_fixed) return real_ticks() + (u64)rb_clock_off;
     u64 g = rb_clock_gen;
     if (tick_gen != g) { tick_gen = g; tick_reads = 0; }
-    return rb_vtick + tick_reads++;
+    u64 v = rb_vtick + rb_stall_add + tick_reads++;
+    if (rb_movie_hi && GetCurrentThreadId() != rb_sp_tid) {   /* (SSBU_RB_CLOCK_MOVIE_REAL: a movie plays or has played) */
+        u64 hi = (u64)rb_movie_hi;
+        if (rb_movie_on) {
+            u64 r = real_ticks() + (u64)rb_movie_off;
+            if (r > v) v = r;
+            if (v > hi) rb_stall_max(&rb_movie_hi, (LONG64)v);
+            return v;
+        }
+        if (v < hi) return hi + tick_reads;   /* (after it: never back) */
+    }
+    if (rb_main_wait_since && clock_stall_now() && GetCurrentThreadId() != rb_sp_tid) {   /* (the main thread in a kernel wait now) */
+        u64 now = now_ns(), h = host1x_last_ns;
+        int ms = h && now - h < 2000000000ull ? clock_stall_movie_ms : clock_stall_ms;   /* (a movie plays: its frames wait less) */
+        u64 from = rb_sp_ns + (u64)ms * 1000000;
+        if (rb_sp_ns && now > from) {
+            LONG64 lead = (LONG64)((now - from) * 12 / 625);
+            if (clock_stall_sync) {   /* (SSBU_RB_CLOCK_STALL_SYNC: up to the cap, not kept; past the cap + the long bound, kept) */
+                LONG64 cap = rb_stall_cap(), over = 0;
+                if (lead > cap) {
+                    u64 late = from + (u64)cap * 625 / 12 + (u64)clock_stall_ms * 1000000;
+                    if (now > late) over = (LONG64)((now - late) * 12 / 625);
+                    lead = cap;
+                }
+                rb_stall_max(&rb_stall_inframe, lead);
+                if (over > 0) rb_stall_max(&rb_stall_lead, over);
+                v += (u64)(lead + over);
+            } else {
+                rb_stall_max(&rb_stall_lead, lead);
+                v += (u64)lead;
+            }
+        }
+    }
+    return v;
 }
 /* The GPU's timer (gpu.c's semaphore timestamps), in rt_now_ns's nanoseconds, which the nv
  * service's GetGpuTime also gives: in a fight it follows rb_vtick from where it stood. (Moving it
@@ -1908,16 +2242,63 @@ int kernel_rb_gpu_clock(u64 *fixed_ns, i64 *off) {
 }
 /* At the safe point, on the main thread, with every other thread at a wait; gpu_now is rt_now_ns(). */
 void rb_clock_frame(int fight, u64 gpu_now) {
+    LONG64 lead = InterlockedExchange64(&rb_stall_lead, 0);   /* (SSBU_RB_CLOCK_STALL: what a stall handed out, kept from now on) */
+    if (lead > 0) {
+        rb_stall_add += (u64)lead; rb_stalls++; rb_stall_ticks_all += lead;
+        if (rb_stalls <= 5 || !(rb_stalls & (rb_stalls - 1)))
+            fprintf(stderr, "[rb] fixed clock: the main thread stood in a kernel wait mid-frame past %d ms (%d while a movie plays); the clock ran "
+                            "%.0f ms more for the other threads (SSBU_RB_CLOCK_STALL; %lld stalls, %.1f s in all)%s\n", clock_stall_ms, clock_stall_movie_ms, lead * 625.0 / 12 / 1e6, rb_stalls,
+                    rb_stall_ticks_all * 625.0 / 12 / 1e9,
+                    clock_stall_sync ? " - SSBU_RB_CLOCK_STALL_SYNC: still waiting past the frame's share and the bound, kept so it never freezes: the games of a pair can go apart" : "");
+    }
+    LONG64 inf = InterlockedExchange64(&rb_stall_inframe, 0);   /* (SSBU_RB_CLOCK_STALL_SYNC: handed out in the frame, not kept) */
+    if (inf > 0) {
+        rb_stalls_inframe++; rb_stall_inframe_all += inf;
+        if (rb_stalls_inframe <= 3 || !(rb_stalls_inframe & (rb_stalls_inframe - 1)))
+            fprintf(stderr, "[rb] fixed clock: the main thread stood in a kernel wait mid-frame past %d ms (%d while a movie plays); the other threads' "
+                            "clock ran %.1f ms on in it, not kept: the next frame's clock is as always (SSBU_RB_CLOCK_STALL_SYNC; %lld such frames, %.1f s in all)\n",
+                    clock_stall_ms, clock_stall_movie_ms, inf * 625.0 / 12 / 1e6, rb_stalls_inframe, rb_stall_inframe_all * 625.0 / 12 / 1e9);
+    }
+    rb_sp_ns = now_ns(); rb_sp_tid = GetCurrentThreadId();
+    if (clock_stall_now() && clock_movie_real) {   /* (SSBU_RB_CLOCK_MOVIE_REAL: a movie plays in a fight with the fixed clock) */
+        u64 h = host1x_last_ns;
+        u64 w = rb_movie_wanted_ns;
+        if (w > h) h = w;
+        int on = fight && rb_clock_fixed && h && h + 2000000000ull > rb_sp_ns;
+        if (on && !rb_movie_on) movie_begin();
+        else if (!on && rb_movie_on) {
+            rb_movie_on = 0;
+            fprintf(stderr, "[rb] fixed clock: the movie is over: the other threads back on the fixed clock, %.0f ms ahead of it until it gets there\n",
+                    (double)((i64)rb_movie_hi - (i64)(rb_vtick + rb_stall_add)) * 625.0 / 12 / 1e6);
+        }
+        if (!fight || !rb_clock_fixed) rb_movie_hi = 0;   /* (out of the fight: as before) */
+    }
     if (fight && !rb_clock_fixed) {
         rb_vtick = real_ticks() + (u64)rb_clock_off;
         rb_gpu_base = gpu_now + (u64)rb_gpu_off; rb_vtick_base = rb_vtick;
+        rb_stall_add = 0;
         rb_clock_fixed = 1;
     } else if (fight) rb_vtick += 320000 / (rt_refresh_mult > 1 ? (u64)rt_refresh_mult : 1);   /* (a pass of the main loop: frame_rate's) */
     else if (rb_clock_fixed) {
         rb_clock_fixed = 0;
+        rb_vtick += rb_stall_add; rb_stall_add = 0;   /* (the real clock goes on from where the stalls left it) */
         rb_clock_off = (i64)(rb_vtick + 320000 - real_ticks());
         rb_gpu_off = (i64)(rb_gpu_base + (rb_vtick + 320000 - rb_vtick_base) * 625 / 12 - gpu_now);
         if (rb_gpu_off < 0) rb_gpu_off = 0;   /* (back to GetGpuTime's real time, which is ahead: a step forward) */
     }
     rb_clock_gen++;
+}
+
+/* (SSBU_RB_MOVIE_FRAMES, hle_rb_movie.c) A fight's movie is being prepared (the fighter manager's prepare_movie): the
+ * other threads go on real time at once (SSBU_RB_CLOCK_MOVIE_REAL), before the video engines have their first job, and
+ * stay so as if one had come now. Only with the fixed clock in a fight and MOVIE_REAL on; 0 when nothing was done. */
+int kernel_rb_movie_now(void) {
+    if (!rb_clock_fixed || !clock_stall_now() || !clock_movie_real) return 0;
+    rb_movie_wanted_ns = now_ns();
+    static volatile LONG begin_lock;
+    if (!rb_movie_on && !InterlockedExchange(&begin_lock, 1)) {
+        if (!rb_movie_on && rb_clock_fixed) movie_begin();
+        InterlockedExchange(&begin_lock, 0);
+    }
+    return 1;
 }

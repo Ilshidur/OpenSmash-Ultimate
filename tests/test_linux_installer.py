@@ -31,6 +31,63 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual([il.update_decision(s) for s in ('identical', 'ahead', 'behind', 'diverged', 'odd')],
                          ['current', 'update', 'newer', 'diverged', 'unknown'])
 
+    def test_update_ref_is_the_release(self):
+        # (0.5.5's first day: Linux copies took main's e436d79, after the release c1c525e - stale_game C8A6C9FA)
+        answers = {}
+        api = lambda url: answers[url.rsplit('/repos/', 1)[1]]
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(il, 'api', api):
+            answers['OpenSmash-Ultimate/OpenSmash-Ultimate/releases/latest'] = ({'tag_name': 'v0.5.5'}, None)
+            self.assertEqual(il.update_ref({}, root), ('v0.5.5', None))
+            self.assertEqual(il.update_ref({'OPENSMASH_UPDATE_COMMIT': 'C1' * 20}, root), ('c1' * 20, None))
+            self.assertEqual(il.update_ref({'OPENSMASH_UPDATE_CHANNEL': 'main'}, root), ('main', None))
+            self.assertEqual(il.update_ref({'SSBU_LINUX_UPDATE_RELEASE': '0'}, root), ('main', None))
+            Path(root, 'tools').mkdir()
+            Path(root, 'tools', 'update_channel.txt').write_text('main\n')
+            self.assertEqual(il.update_ref({}, root), ('main', None))
+            Path(root, 'tools', 'update_channel.txt').unlink()
+            answers['OpenSmash-Ultimate/OpenSmash-Ultimate/releases/latest'] = (None, (True, 'HTTP 404'))
+            self.assertEqual(il.update_ref({}, root), ('main', None))   # (no release yet)
+            answers['OpenSmash-Ultimate/OpenSmash-Ultimate/releases/latest'] = (None, (False, 'rate limit'))
+            self.assertEqual(il.update_ref({}, root), (None, 'rate limit'))   # (never main when GitHub does not say)
+
+    def test_copy_on_main_goes_to_the_release(self):
+        local, release = 'e4' * 20, 'c1' * 20
+        answers = {'releases/latest': ({'tag_name': 'v0.5.5'}, None),
+                   'commits/v0.5.5': ({'sha': release, 'commit': {'committer': {'date': '2026-12-01T11:00:00Z'}}}, None),
+                   f'compare/{local}...{release}': ({'status': 'behind', 'ahead_by': 0, 'commits': []}, None)}
+        api = lambda url: answers[url.split('OpenSmash-Ultimate/OpenSmash-Ultimate/', 1)[1]]
+        got = []
+        a = types.SimpleNamespace(no_update=False, dry_run=False)
+        with unittest.mock.patch.object(il, 'api', api), unittest.mock.patch.object(il, 'local_commit', lambda: local), \
+                unittest.mock.patch.object(il, 'update_from_zip', lambda *x: got.append(x) or True), \
+                unittest.mock.patch.object(il.os.path, 'isdir', lambda p: False), \
+                unittest.mock.patch.dict(il.os.environ, {}, clear=False), contextlib.redirect_stdout(io.StringIO()):
+            il.os.environ.pop('OPENSMASH_UPDATE_COMMIT', None)
+            il.os.environ.pop('OPENSMASH_UPDATE_CHANNEL', None)
+            il.os.environ.pop('SSBU_LINUX_UPDATE_RELEASE', None)
+            self.assertTrue(il.step_update(a))
+        self.assertEqual(got, [(local, release, '2026-12-01')])
+
+    def test_launcher_names_the_release_commit(self):
+        # (v0.5.7) the Linux/macOS launcher hands the release's commit over (OPENSMASH_UPDATE_COMMIT, as the Windows launcher
+        # does): a copy on main after the release (bf59179 after 0.5.6's 7930bdc) goes back to it
+        local, release = 'bf' * 20, '79' * 20
+        answers = {f'commits/{release}': ({'sha': release, 'commit': {'committer': {'date': '2026-12-01T11:00:00Z'}}}, None),
+                   f'compare/{local}...{release}': ({'status': 'behind', 'ahead_by': 0, 'commits': []}, None)}
+        api = lambda url: answers[url.split('OpenSmash-Ultimate/OpenSmash-Ultimate/', 1)[1]]
+        got, out = [], io.StringIO()
+        a = types.SimpleNamespace(no_update=False, dry_run=False)
+        with unittest.mock.patch.object(il, 'api', api), unittest.mock.patch.object(il, 'local_commit', lambda: local), \
+                unittest.mock.patch.object(il, 'update_from_zip', lambda *x: got.append(x) or True), \
+                unittest.mock.patch.object(il.os.path, 'isdir', lambda p: False), \
+                unittest.mock.patch.dict(il.os.environ, {'OPENSMASH_UPDATE_COMMIT': release.upper()}, clear=False), \
+                contextlib.redirect_stdout(out):
+            il.os.environ.pop('OPENSMASH_UPDATE_CHANNEL', None)
+            il.os.environ.pop('SSBU_LINUX_UPDATE_RELEASE', None)
+            self.assertTrue(il.step_update(a))
+        self.assertEqual(got, [(local, release, '2026-12-01')])
+        self.assertIn("putting the release's in place", out.getvalue())
+
     def test_removed_paths(self):
         old = ['a.py', 'tools/gone.py', 'tools/kept.py', '../outside', '/abs', 'c:/x', 'a/../b']
         self.assertEqual(il.removed_paths(old, ['a.py', 'tools/kept.py']), ['tools/gone.py'])
@@ -103,6 +160,16 @@ class SystemTests(unittest.TestCase):
         run, calls = run_with([False])                      # only optional ones, not taken: no more tries
         self.assertFalse(il.install_layered(['vulkan-tools'], run))
         self.assertEqual(len(calls), 1)
+
+    def test_a_layering_that_cannot_be_solved_points_to_a_container(self):
+        # (#464: Bazzite leaves Fedora's mesa out, so SDL2-devel can't be layered; no retry or restart helps)
+        text = il.layer_failed(['SDL2-devel'])
+        self.assertIn('SDL2-devel', text)
+        self.assertIn('another transaction', text)
+        self.assertIn('filtered out by exclude filtering', text)
+        self.assertIn('toolbox or distrobox', text)
+        with unittest.mock.patch.dict(os.environ, {'SSBU_LAYER_HINT': '0'}):
+            self.assertNotIn('distrobox', il.layer_failed(['SDL2-devel']))
 
     def test_still_missing(self):
         here = {'clang', 'lld'}
@@ -612,7 +679,7 @@ class GenerateOnlyTests(unittest.TestCase):
                 build=lambda nso, target, jobs, per_file, imports=None: done.append(('build', os.path.basename(target))),
                 compile_dirs=compile_dirs,
                 link=lambda dirs, exe, steps=None: done.append(('link', exe)) or True,
-                modcache=types.SimpleNamespace(build_info=lambda t: None, find_built=lambda *x: None,
+                modcache=types.SimpleNamespace(build_info=lambda t: None, find_built=lambda *x: None, by_meaning=lambda: False,
                                                write_stamp=lambda t, *x: stamps.append(os.path.basename(t))))
             no_title = unittest.mock.patch.object(g['progress'], 'save_title', return_value=None)   # (the bar's)
             with contextlib.redirect_stdout(io.StringIO()), no_title:

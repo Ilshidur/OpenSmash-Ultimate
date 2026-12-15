@@ -18,10 +18,11 @@
  * M1 measures, per fight frame, at that point: the host stack pointer (a state that includes
  * the host stack above it needs it to be the same every frame), how long until every other
  * guest thread is asleep in kwait (kernel_rb_census), which threads were not, and the fibers. */
-#ifndef _WIN32
-/* Rollback netplay is written for Windows (its savestates copy Windows host stacks and fiber
- * blocks): elsewhere the switch is never on, and these stand-ins keep the other files and the
- * wraps (hle_rb_wraps.c) as they are with it off. */
+#if !defined(_WIN32) && !defined(__linux__)
+/* Rollback netplay's savestates copy x86-64 host stacks and the platform layer's fiber blocks:
+ * it is built for Windows and Linux only. Elsewhere (macOS' arm64 program) the switch is never
+ * on, and these stand-ins keep the other files and the wraps (hle_rb_wraps.c) as they are with
+ * it off. */
 #include <string.h>
 #include "host.h"
 #include "net_results.h"   /* (MatchMastery: rb_mastery_take) */
@@ -49,17 +50,22 @@ void rb_shadow_note(u64 at, u64 size) { (void)at; (void)size; }
 int rb_net_fixed_clock(void) { return 0; }
 int rb_online_match_now(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_net_fight_now(void) { return 0; }      /* (ipc_vi.c: low_latency's hold) */
+#include "net_ping.h"
+int rb_net_ping_view(NetPingView *v) { memset(v, 0, sizeof *v); return 0; }   /* (gpu_overlay.c: no online rollback fight here) */
 int rb_sd_hold_now(void) { return 0; }        /* (hle_online_delay.c) */
 int rb_online_match_reported(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_online_self_cut(void) { return 0; }    /* (hle_online_delay.c) */
 int rb_mastery_take(MatchMastery *out, int me) { (void)me; memset(out, 0, sizeof *out); return 0; }   /* (hle_online_delay.c: no fight read here) */
+int rb_gn_fight_over(void) { return -1; }   /* (hle_online_delay.c, #686: no fight read here) */
 #else
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#ifdef _WIN32
 #include <intrin.h>
+#endif
 #include <xmmintrin.h>
 #include <time.h>
 #include <stdarg.h>
@@ -71,6 +77,8 @@ int rb_mastery_take(MatchMastery *out, int me) { (void)me; memset(out, 0, sizeof
 #include "runahead.h"
 #include "net_backend.h"
 #include "net_results.h"   /* (the lobby's count of matches played: online_report_match) */
+#include "mastery_tag.h"   /* (the results' tag shows mastery points: hle_mastery_tag.c) */
+#include "hle_rb_autodelay.h"   /* (0.6.0: the Auto input delay rule, SSBU Arena's v5) */
 
 void kernel_rb_census(const void *self, u32 *alive, u32 *waiting, u32 *sleeping, u64 *busy, u32 max, u32 *nbusy);
 void fiber_rb_census(u32 *live, u32 *running);
@@ -152,6 +160,7 @@ static double now_ms(void) {
 
 static void frame_end_before(Cpu *c, const u64 args[8], void *ctx);
 static void frame_end_after(Cpu *c, const u64 args[8], void *ctx);
+static void quit_held_tick(Cpu *c);   /* (the opponent-quit notice's held error: SSBU_QUIT_NOERR) */
 static void record_before(Cpu *c, const u64 args[8], void *ctx);
 static void record_after(Cpu *c, const u64 args[8], void *ctx);
 static int rb_by_default;   /* (rollback netplay on because the game was started online: net.h's net_rollback_default) */
@@ -169,6 +178,10 @@ __attribute__((constructor)) static void rb_init(void) {
     {   extern int kernel_rb_online; const char *e = getenv("SSBU_RB");
         if (!(e && *e) && net_rollback_default()) kernel_rb_online = rb_by_default = 1; }
     rb_on = kernel_rb_switch();
+#ifdef __linux__   /* (0.6.1: Linux's game asked for rollback online but has it off - kernel.c's kernel_rb_auto_allowed) */
+    if (!rb_on && rb_by_default)
+        fprintf(stderr, "[rb] rollback netplay off on Linux for now (0.6.1): the game's own netcode (SSBU_RB_LINUX=1 to test it)\n");
+#endif
     if (!rb_on) return;   /* (off: no hook, no line; the wraps only call the game's functions) */
     rb_log = log && *log && *log != '0';
     if (q && *q) quiet_limit_ms = atof(q);
@@ -303,18 +316,25 @@ static void sd_hold_arm(Cpu *c);
 static void sd_hold_frame(Cpu *c);
 static void sd_hold_end(const char *why);
 static void sd_hold_fight(void);
+static void dcd_pre_start(void);   /* (SSBU_RB_DCDEFER_PRE: what the game gives back kept committed from the set-up's copy on, below) */
+static void dcd_pre_fight(int deferred);
+static void dcd_pre_drop(const char *why);
 static void ms_fight_start(void);   /* (OpenSmash mastery points: what this game saw of the match, below) */
 static void ms_fight_end(void);
+static void auto_cost_fight_end(void);   /* (0.6.0 Auto delay v5: this PC's rollback cost, below) */
+static void ms_gn_frame(void);
 static void ms_sample(void);
 static void safe_point(Cpu *c, uintptr_t sp) {
     S.points++;
     int on = fight_on();
     if (!on) {
+        if (!S.in_fight) ms_gn_frame();   /* (#686: a fight of the game's own netcode, read for its mastery) */
         if (S.in_fight) {
             ms_fight_end();   /* (before the match's report: online_restore) */
             int hold = sd_hold_begin(c);   /* (a tie: the match goes on with a sudden death, the same match's next fight) */
             summary(hold ? "fight over (a sudden death may follow)" : "fight over"); S.in_fight = 0; rb_pin(0); gc_skipf_summary();
             { void perf_rb_fight(int desyncs); perf_rb_fight(net_mode == 2 ? (int)net_desyncs : 0); }   /* (debug_perf_session.c) */
+            auto_cost_fight_end();   /* (0.6.0 Auto delay v5: the fight's catch-ups -> this PC's rollback cost for the next Auto pick) */
             if (!hold) online_restore();   /* (an Online match: the game's own set-up back for its results) */
             { void rb_state_map_fight(int on); rb_state_map_fight(0); }   /* (hle_rb_state.c: the alias area writable again) */
             ra_fight_over();   /* (before the catch-up's end below: run-ahead's hidden frame is not one) */
@@ -333,6 +353,8 @@ static void safe_point(Cpu *c, uintptr_t sp) {
             rb_catchup = 0;
             { void rb_release_held(void); rb_release_held(); }
             if (net_mode == 2) { void rb_ring_drop(void); rb_ring_drop(); }   /* (the GO! freeze: no undo of the next loading at the next fight's first save) */
+            { void kernel_rb_defer_fight(int on); kernel_rb_defer_fight(0); }   /* (kernel.c SSBU_RB_DCDEFER: what the game gave back in the fight, decommitted now) */
+            { void kernel_dcd_hold(int on); kernel_dcd_hold(0); }   /* (kernel.c SSBU_DCDEFER_ALL: kept outside a fight again from now on) */
             if (hold) sd_hold_arm(c);
         } else if (sd_holding) sd_hold_frame(c);
         return;
@@ -347,7 +369,9 @@ static void safe_point(Cpu *c, uintptr_t sp) {
          * for the other threads at each frame - the cost a player saw after turning run-ahead off, until a restart) */
         S.idle = rb_idle();
         if (!S.idle) { void rb_state_map_fight(int on); rb_state_map_fight(1); }   /* (hle_rb_state.c: the fight's first save turns the state map on) */
-        else fprintf(stderr, "[rb] this fight needs no savestates (run-ahead off, no rollback): no per-frame work\n");
+        /* (kernel.c SSBU_RB_DCDEFER: an online rollback fight keeps what the game gives back committed until it ends) */
+        if (!S.idle && net_mode == 2) { void kernel_rb_defer_fight(int on); kernel_rb_defer_fight(1); dcd_pre_fight(1); }
+        else { dcd_pre_fight(0); fprintf(stderr, "[rb] this fight needs no savestates (run-ahead off, no rollback): no per-frame work\n"); }
         summary("fight start");   /* (clears the window; its numbers are all zero) */
         if (net_mode == 2) net_gone_reset();
         online_fight_start();
@@ -749,7 +773,7 @@ static void fight_hash(Cpu *c, long long verify_frame) {
     fight_frame(c, &f);
     if (all) {
         if (!hash_out) {
-            hash_out = fopen("build\\rb_hash.txt", "w");
+            hash_out = fopen("build/rb_hash.txt", "w");
             fprintf(stderr, "[rb] fight hash: every fight frame, one line per fighter, in build\\rb_hash.txt; script random generators at %#llx\n", rng_base());
         }
         if (hash_out) {
@@ -956,10 +980,18 @@ static void ring_test(Cpu *c, u64 frame) {
 static u32 net_gone_after[RBN_PLAYERS];
 static const char *net_gone_why[RBN_PLAYERS];
 static int net_gone_shown[RBN_PLAYERS];
+static int net_gone_dump_late[RBN_PLAYERS];   /* (a LEFT's report not written yet: net_gone_show writes it) */
+static const char NET_LEFT_WHY[] = "they left the fight or lost their connection";
 static double net_pads_heard_ms[RBN_PLAYERS];
 static int net_left_take(const u8 *buf, int len);
 static void net_gone_check(u32 key, double waited_ms);
 static int net_mode = -1, net_delay = 2, net_lag_lo = 1, net_lag_hi = 6, net_loss = 10, net_frames = 1800;
+/* (the ping overlay, net_ping.h: SSBU_NET_PING) each player's round trips as the overlay shows them, from the HELLOs and
+ * the PADS acks below (this game's thread); how the input delay was chosen (NET_DELAY_*: the host's own, the others'
+ * from its HELLO). Read by the render thread (rb_net_ping_view); nothing of the fight reads them. */
+#include "net_ping.h"
+static NetPingHist ping_hist[RBN_PLAYERS];
+static volatile int net_delay_how;
 static u32 net_key0;            /* the logic frame the fight started at */
 static double net_t0;           /* and when (ms) */
 static u8 *net_got;             /* by frame - net_key0: delivered */
@@ -1029,6 +1061,57 @@ static int bn_on_ = -1;              /* (on: 1) */
 static long long bn_walk_from = -1;  /* (the fight frame from which player 1 walks off the stage) */
 static void bn_catch(void);
 void input_seq_mark(const char *what);   /* (hle_hid.c) */
+/* (0.6.0) Auto input delay v5, the same rule as SSBU Arena's (hle_rb_autodelay.h, AUTO_DELAY_V5_1412.md): the v4 rule on the
+ * newest round trips (RTT_eff = p90 + half of p90 - p50; round((RTT_eff / 2 + 3 ms) / 16.667 ms + 2)), plus 1 frame when this PC's
+ * rollbacks recently took 40 ms or more at the 99th percentile, plus 2 from 60 ms; at least 2, at most 7 - but never under the
+ * 0.5.x rule (rbn_online_delay_for_rtt), which gives 8-9 only from about 259 ms. Why: SSBU Arena's weekend telemetry (2,777
+ * rollback matches, 11-14/12): one frame under v4 rolls back more in every round-trip band, and a slow PC on a steady ping falls
+ * behind and spirals; its previous match's rollback cost predicts it. Here the cost is the catch-ups' time (perf_rb_catch: from the
+ * load to the end of the frames run again) of a fight with at least RBAD_V5_COST_MIN_TICKS catch-ups; the newest such fight's
+ * 99th percentile is kept in SSBU_RB_AUTO_COST_FILE (default build/rb_autodelay_cost.txt, "v5cost <ms> <age>") and forgotten after
+ * RBAD_V5_COST_KEEP fights without one. A joiner sends its frames (0..2) in its hellos (RbnHello.cost); the host adds the largest.
+ * SSBU_RB_AUTO_DELAY_V5=0: the 0.5.x rule exactly (the cost is still measured); SSBU_RB_AUTO_COST_MS=<ms>: that cost (tests). */
+static int auto_v5_on(void) {
+    static int on = -1; if (on < 0) { const char *e = getenv("SSBU_RB_AUTO_DELAY_V5"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static double auto_v5_cost_ms = -1; static int auto_v5_age, auto_v5_loaded;
+static const char *auto_cost_path(void) { const char *p = getenv("SSBU_RB_AUTO_COST_FILE"); return p && *p ? p : "build/rb_autodelay_cost.txt"; }
+static double auto_v5_cost(void) {                      /* this PC's remembered rollback cost (ms, -1: none) */
+    const char *e = getenv("SSBU_RB_AUTO_COST_MS");
+    if (e && *e) return atof(e);
+    if (!auto_v5_loaded) {
+        auto_v5_loaded = 1;
+        FILE *f = fopen(auto_cost_path(), "rb");
+        if (f) { double c = -1; int a = 0; if (fscanf(f, "v5cost %lf %d", &c, &a) == 2 && c >= 0 && c < 100000 && a >= 0) { auto_v5_cost_ms = c; auto_v5_age = a; } fclose(f); }
+    }
+    return auto_v5_cost_ms;
+}
+static int auto_v5_bump(void) { return rbad_v5_cost_frames(auto_v5_cost()); }   /* (0..2 frames) */
+#define AUTO_CATCH_STEP 0.25                            /* ms a bucket */
+#define AUTO_CATCH_BUCKETS 1600                         /* to 400 ms; the last takes what is longer */
+static unsigned auto_catch_h[AUTO_CATCH_BUCKETS]; static long long auto_catch_n;
+static void auto_cost_catch(double ms) {                /* (catch_done) a catch-up of an online rollback fight */
+    if (net_mode != 2) return;
+    int b = (int)(ms / AUTO_CATCH_STEP);
+    auto_catch_h[b < 0 ? 0 : b >= AUTO_CATCH_BUCKETS ? AUTO_CATCH_BUCKETS - 1 : b]++; auto_catch_n++;
+}
+static void auto_cost_fight_end(void) {                 /* (a fight is over) its catch-ups' p99 -> the remembered cost, saved */
+    if (net_mode != 2) { memset(auto_catch_h, 0, sizeof auto_catch_h); auto_catch_n = 0; return; }
+    double p99 = -1;
+    if (auto_catch_n > 0) {
+        long long want = (long long)((double)auto_catch_n * 0.99), sum = 0;   /* (as debug_perf_session.c's pct) */
+        for (int i = 0; i < AUTO_CATCH_BUCKETS; i++) { sum += auto_catch_h[i]; if (sum > want) { p99 = (i + 0.5) * AUTO_CATCH_STEP; break; } }
+    }
+    auto_v5_cost();
+    double before = auto_v5_cost_ms; long long n = auto_catch_n;
+    rbad_v5_cost_update(&auto_v5_cost_ms, &auto_v5_age, p99, n);
+    FILE *f = fopen(auto_cost_path(), "wb");
+    if (f) { if (auto_v5_cost_ms >= 0) fprintf(f, "v5cost %.2f %d\n", auto_v5_cost_ms, auto_v5_age); fclose(f); }
+    fprintf(stderr, "[rb] input delay Auto v5: this PC's rollback cost: this fight p99 %.1f ms over %lld catch-ups; remembered %.1f -> %.1f ms (age %d) -> +%d frame(s) on the next Auto pick%s\n",
+            p99, n, before, auto_v5_cost_ms, auto_v5_age, rbad_v5_cost_frames(auto_v5_cost_ms), auto_v5_on() ? "" : " (v5 off: SSBU_RB_AUTO_DELAY_V5=0)");
+    memset(auto_catch_h, 0, sizeof auto_catch_h); auto_catch_n = 0;
+}
 static void catch_done(u32 key, double ms) {
     static double slow = -1;
     if (slow < 0) { const char *e = getenv("SSBU_RB_CATCH_SLOW"); slow = e && *e ? atof(e) : 25; }
@@ -1036,6 +1119,7 @@ static void catch_done(u32 key, double ms) {
     int d = catch_depth < 15 ? catch_depth : 15;
     catch_d_n[d]++; catch_d_ms[d] += ms; catch_d_load[d] += catch_load_ms;
     { void perf_rb_catch(int depth, double ms); perf_rb_catch(catch_depth, ms); }   /* (debug_perf_session.c: the session's summary) */
+    auto_cost_catch(ms);   /* (0.6.0 Auto delay v5) */
     if (catch_depth > 0 && ms > catch_load_ms) net_sp_cr += ((ms - catch_load_ms) / catch_depth - net_sp_cr) * 0.05;   /* (the saves' spacing) */
     if (ms > 1000.0 / 60) catch_over++;
     if (ms < slow || catch_lines >= 40) return;
@@ -1293,8 +1377,33 @@ static void net_wait_say(const char *what) {
         snprintf(s, sizeof s, "%s (%d of %d players here)", what, k, net_n);
     } else if (what) snprintf(s, sizeof s, "%s", what);
     gfx_set_status(s);
-    FILE *f = fopen("build\\rollback_status.txt", "w");
+    FILE *f = fopen("build/rollback_status.txt", "w");
     if (f) { fputs(s, f); fclose(f); }
+}
+/* (0.5.5) SSBU_RB_WAIT_NOTE (default on; 0: as 0.5.4): a fight frame that has waited 1 s for another player's pads
+ * says so - the wait popup (the loading animation in the corner, as before the fight) and the window's title - and the
+ * log says how long it waited. Before, the picture just stood still (22 PCs in the freeze reports of 25-30/11, most at
+ * fight frame 7 with the other game never in the fight; players closed the game). Nothing of the fight changes; the
+ * watchdog still reports such a wait as before. With it on, net_gone_reset also starts net_gone_check's stall clock
+ * again, so that wait ends after NET_SILENT_MS as meant ("Lost player"), not minutes later. */
+static int net_wait_note_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_RB_WAIT_NOTE"); on = !(e && *e == '0'); }
+    return on;
+}
+static void net_wait_note(u32 key, int on) {
+    void display_wait_popup(const char *note);
+    static double t0; static long long notes;
+    if (on) {
+        t0 = now_ms(); notes++;
+        display_wait_popup("Waiting for the other player");
+        gfx_set_status("Waiting for the other player...");
+        if (notes <= 10) fprintf(stderr, "[rb] net mode: logic frame %u has waited 1 s for the other players' pads: the wait is shown (SSBU_RB_WAIT_NOTE)\n", key);
+    } else {
+        display_wait_popup(NULL);
+        gfx_set_status("");
+        if (notes <= 10) fprintf(stderr, "[rb] net mode: logic frame %u: the wait for the other players' pads ended %.1f s after it was shown\n", key, (now_ms() - t0) / 1000);
+    }
 }
 int rbl_who(void);
 void rbl_assign(int p);
@@ -1311,6 +1420,8 @@ static void net_hello_send(void);
 static int hs_delay_ready;                 /* (player 1: net_delay is chosen; player 2: taken from player 1) */
 static u64 hs_peer_t[RBN_PLAYERS], hs_peer_t_at[RBN_PLAYERS];   /* each player's newest hello clock, and when (our us) it came */
 static double hs_rtt_min[RBN_PLAYERS], hs_rtt_t0[RBN_PLAYERS]; static int hs_rtt_n[RBN_PLAYERS];   /* (the least: once n > 0) */
+static long hs_rtt_ring[RBN_PLAYERS][RBAD_V3_WINDOW]; static int hs_rtt_ring_n[RBN_PLAYERS];   /* (0.6.0 Auto v5: the newest round trips, us) */
+static int hs_peer_cost[RBN_PLAYERS];     /* (0.6.0, the host: each joiner's hello cost byte, RbnHello.cost; 0 = not said) */
 static int hs_agreed_by[RBN_PLAYERS];      /* (the host: which players have the seed) */
 static u64 now_us(void) { return (u64)(now_ms() * 1000.0); }
 /* (hle_hid.c) the other PC's player's controller slot, in net mode: connected here as a Pro Controller always */
@@ -1359,6 +1470,7 @@ static double hs_heard_ms[RBN_PLAYERS];    /* (the host: when each player was la
 static int hs_agreed;
 static void net_forget_player(int p) {      /* (the host: a slot given to another game) */
     hs_rtt_n[p] = 0; hs_rtt_min[p] = 0; hs_peer_t[p] = 0; hs_agreed_by[p] = 0; hs_slot_id[p] = 0;
+    hs_rtt_ring_n[p] = 0; hs_peer_cost[p] = 0;
     hs_agreed = 0;   /* (the newcomer must take the seed too) */
 }
 static int net_join(u64 id) {
@@ -1406,14 +1518,17 @@ static int net_hello_heard(const RbnHello *h) {
         if (net_local == 0 && p >= net_n) return 0;  /* (the host: a player past the count) */
         if (rbl_accept(p) < 0) return 0;
     }
-    if (net_local == 0) hs_heard_ms[p] = now_ms();
+    if (net_local == 0) { hs_heard_ms[p] = now_ms(); hs_peer_cost[p] = h->cost; }
     if (net_local != 0 && h->assign) net_take_number(h->assign - 1, h->players);
     u64 now = (u64)(rbl_last_arrival_ms() * 1000.0);
     if (h->t) { hs_peer_t[p] = h->t; hs_peer_t_at[p] = now; }
     if (h->echo && h->echo + h->hold <= now) {
         double rtt = (double)(now - h->echo - h->hold) / 1000.0;
         if (!hs_rtt_n[p] || rtt < hs_rtt_min[p]) hs_rtt_min[p] = rtt;
+        hs_rtt_ring[p][hs_rtt_ring_n[p]++ % RBAD_V3_WINDOW] = (long)(rtt * 1000.0 + 0.5);   /* (0.6.0 Auto v5) */
+        if (hs_rtt_ring_n[p] >= 2 * RBAD_V3_WINDOW) hs_rtt_ring_n[p] -= RBAD_V3_WINDOW;
         if (!hs_rtt_n[p]) hs_rtt_t0[p] = now_ms();
+        net_ping_sample(&ping_hist[p], now_ms(), rtt);
         if (hs_rtt_n[p]++ < 3 || !(hs_rtt_n[p] % 3000))   /* (a wait at the set-up measures thousands: M7 logs fewer) */
             fprintf(stderr, "[rb] handshake: round trip to player %d %.1f ms (least so far %.1f, %d measured)\n", p + 1, rtt, hs_rtt_min[p], hs_rtt_n[p]);
     }
@@ -1424,7 +1539,7 @@ static u32 net_remote_low(void) {
     if (net_mode != 2) return rbn_remote_newest(1);
     u32 low = ~0u;
     for (int p = 0; p < net_n; p++) {
-        if (p == net_local || (rbn_gone_after(p) && rbn_remote_newest(p) >= rbn_gone_after(p))) continue;   /* (gone: all its pads known) */
+        if (p == net_local || rbn_gone_known(p)) continue;   /* (gone: all its pads known) */
         if (rbn_remote_newest(p) < low) low = rbn_remote_newest(p);
     }
     return low == ~0u ? 0 : low;
@@ -1503,11 +1618,12 @@ static void net_deliver(u32 now, int force) {
     while (net_low - net_key0 < 1u << 20 && net_got[net_low - net_key0]) net_low++;
 }
 void rb_ring_memory(char *buf, size_t size);   /* (hle_rb_state.c) */
+static int early_send_on(void); static long long early_sends, early_skipped;   /* (SSBU_RB_EARLY_SEND, below) */
 static void net_report(void) {
     char name[64];
     {   char m[768]; rb_ring_memory(m, sizeof m); fprintf(stderr, "[rb] ring memory at the fight's end: %s\n", m); }
-    if (net_mode == 2) snprintf(name, sizeof name, "build\\rb_net_%d.txt", net_local);
-    else snprintf(name, sizeof name, "build\\rb_loop_%d.txt", net_lag_hi);
+    if (net_mode == 2) snprintf(name, sizeof name, "build/rb_net_%d.txt", net_local);
+    else snprintf(name, sizeof name, "build/rb_loop_%d.txt", net_lag_hi);
     FILE *o = fopen(name, "w");
     long long n = 0;
     if (o) {
@@ -1529,6 +1645,9 @@ static void net_report(void) {
             rb_fiber_retried_ok, rb_fiber_refused, net_older);
     fprintf(stderr, "[rb] net check: %lld frames hashed again after a rollback with their pads all real, %lld of them DIFFERENT%s\n", net_again, net_again_bad,
             net_again_bad ? " (the passes are in the log: net check lines)" : "");
+    if (net_mode == 2)
+        fprintf(stderr, "[rb] early send (SSBU_RB_EARLY_SEND=%d): %lld pads sent at their frame's first read, %lld safe point sends left out as already sent\n",
+                early_send_on(), early_sends, early_skipped);
     fprintf(stderr, "[rb] loop mode done (delay %d, lag %d..%d, loss %d%%): %lld rollbacks (depths%s), %lld frames run again, caught up %.1f ms mean (max %.1f); "
             "%lld frames waited for pads (%.1f ms), %lld rollbacks too deep for the ring; %lld final hashes in %s\n",
             net_delay, net_lag_lo, net_lag_hi, net_loss, net_rollbacks, k ? hist : " none", net_rerun,
@@ -1762,6 +1881,7 @@ static void net_receive(u32 key) {
             double rtt = rbl_last_arrival_ms() - net_sent_ms[ack & (RBN_RING - 1)];   /* (by arrival: the link's thread) */
             if (rtt < net_rtt_min_s) net_rtt_min_s = rtt;
             net_rtt_sum += rtt; net_rtt_n++;
+            net_ping_sample(&ping_hist[p], now_ms(), rtt);
         }
         if (ack > net_acked_by[p]) net_acked_by[p] = ack;
         if (m.frame > net_heard[p]) net_heard[p] = m.frame;
@@ -1819,6 +1939,34 @@ static void net_send(u32 key) {
     m.check_frame = net_final_frame(key, &h); m.check = (u32)h;
     size_t len = rbn_build(buf, sizeof buf, &m);
     if (len) { rbl_send(buf, (int)len); net_msgs_out++; net_bytes_s += (long long)len; net_msgs_s++; if ((long long)len > net_bytes_max_s) net_bytes_max_s = (long long)len; }
+}
+/* SSBU_RB_EARLY_SEND (default 1; 0 = as 0.5.3): this game's pad goes out at the frame's first read of it, not at the next safe
+ * point. The main loop runs: safe point K, the pads read for logic frame K (~1 ms in), the frame's work, the wait for the
+ * display, the GPU's commands, safe point K + 1 - and only there, after its save, was the pad read in frame K queued for
+ * K + 1 + delay and sent. Every pad left this PC a frame late (the wait and the save: ~15-20 ms), which the other game
+ * paid as a frame more of rollback on every wrong guess (field logs of 0.5.x: at a 40 ms round trip and delay 2 the
+ * rollbacks were 3-4 frames deep where the trip asks for 0-1). Now the first read of this game's own pad in a real pass of
+ * logic frame K (the main thread, the frame after safe point K) fixes it for K + 1 + delay - rbn_local, as the safe point
+ * would, so both games hold the same value - and sends it at once; the safe point K + 1 then finds it queued and sends
+ * nothing more for it (its acks go with the next one). Live controllers: the first read's value, not the frame's last
+ * (a few ms earlier). Nothing else changes: the queue, the guesses, the frame advantage (each message says the frame its
+ * sender runs, K here), the time sync, the handshake. =2: both sends (the early one and the safe point's). */
+static int early_on = -1;
+static u32 early_key;                    /* (the logic frame whose first read sent its pad; 0: none this fight) */
+static long long early_sends, early_skipped;
+static int early_send_on(void) {
+    if (early_on < 0) { const char *e = getenv("SSBU_RB_EARLY_SEND"); early_on = e && *e ? atoi(e) : 1; if (early_on < 0 || early_on > 2) early_on = 1; }
+    return early_on;
+}
+static void net_early_send(u32 key) {
+    if (!early_send_on() || !S.in_fight || !net_armed || !net_got || net_done || rb_catchup || net_resync_pending) return;
+    if (GetCurrentThreadId() != S.thread || key != pr_sp_lf || key == early_key || key < net_key0) return;
+    early_key = key;
+    rbn_local(key + 1, net_live == 1 ? net_live_pad : net_pad(net_local, key + 1));
+    u32 nw = rbn_local_newest();
+    if (net_sent_at[nw & (RBN_RING - 1)] != nw) { net_sent_at[nw & (RBN_RING - 1)] = nw; net_sent_ms[nw & (RBN_RING - 1)] = now_ms(); }
+    net_send(key);
+    early_sends++;
 }
 /* ---- SSBU_RB_STDBENCH: THE STANDARD ROLLBACK BENCH (test only; SSBU Arena's rb_bench.c, round 12, ported) --------------
  * SSBU_RB_STDBENCH=<warm>,<measured>,<stages>, with SSBU_RB=1, the loop mode (SSBU_RB_NET=loop,<delay>,<lag>,<lag>,0,<frames>)
@@ -2076,9 +2224,17 @@ static void bn_catch(void) {
  * It places EVERY thread of the process (the GPU's, the driver's, audio, the window) and the copy threads on the other
  * L3 for the saves too; Arena places only its copy helpers, the task workers and the render threads, and moves the
  * copies to the other L3 only for loads. To be redone that way before it is tried again. */
+#ifdef _WIN32
 #include <tlhelp32.h>
+#endif
 void rb_copy_threads_mask(u64 mask);   /* (hle_rb_state.c) */
 static int pin_on; static u64 pin_m[3]; static DWORD pin_main;
+#ifndef _WIN32
+/* (Linux: /proc task enumeration and affinity are not wired to the placement yet; PIN is off by
+ * default. The copy threads still get their mask, which the Linux layer ignores.) */
+static int pin_topology(u64 m[3]) { (void)m; return 0; }
+static void pin_apply(u64 mm, u64 mc, u64 mo) { (void)mm; (void)mo; rb_copy_threads_mask(mc); }
+#else
 static int pin_topology(u64 m[3]) {
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationAll, NULL, &len);
@@ -2121,6 +2277,8 @@ static void pin_apply(u64 mm, u64 mc, u64 mo) {
     }
     rb_copy_threads_mask(mc);
 }
+#endif   /* _WIN32 */
+
 static void rb_pin(int on) {
     if (on) {
         const char *e = getenv("SSBU_RB_PIN");
@@ -2408,7 +2566,7 @@ static void net_step(Cpu *c, u64 frame) {
         net_fight = S.fights;
         if (!net_got) { net_got = calloc(1u << 20, 1); net_final = calloc(1u << 20, sizeof *net_final); }
         else { memset(net_got, 0, 1u << 20); memset(net_final, 0, (1u << 20) * sizeof *net_final); }
-        if (net_delay < 0) { net_delay = 2; fprintf(stderr, "[rb] net mode: no input delay agreed (no handshake): 2\n"); }
+        if (net_delay < 0) { net_delay = 2; net_delay_how = NET_DELAY_FIXED; fprintf(stderr, "[rb] net mode: no input delay agreed (no handshake): 2\n"); }
         if (net_mode == 2) {
             int measured = 0;
             for (int p = 0; p < RBN_PLAYERS; p++) measured |= hs_rtt_n[p] > 0;
@@ -2475,6 +2633,7 @@ static void net_step(Cpu *c, u64 frame) {
         memset(net_sent_at, 0, sizeof net_sent_at);
         rbl_stats(&net_link_base[0], &net_link_base[1], &net_link_base[2]);
         net_key0 = net_low = key; net_t0 = now_ms(); net_done = 0;
+        early_key = 0; early_sends = early_skipped = 0;   /* (SSBU_RB_EARLY_SEND) */
         we_sp_ok = 0;
         pace_reset(key);
         fprintf(stderr, "[rb] loop mode: fight starts at logic frame %u\n", key);
@@ -2736,7 +2895,8 @@ static void net_step(Cpu *c, u64 frame) {
         if (net_sent_at[nw & (RBN_RING - 1)] != nw) { net_sent_at[nw & (RBN_RING - 1)] = nw; net_sent_ms[nw & (RBN_RING - 1)] = now_ms(); }
         net_receive(key);
         net_compare(key);
-        net_send(key);
+        if (early_send_on() == 1 && early_key && early_key + 1 == key) early_skipped++;   /* (SSBU_RB_EARLY_SEND: sent at the frame's first read) */
+        else net_send(key);
         net_gone_check(key, 0);
         rb_io_gate(key);   /* (SSBU_RB_IO_BARRIER: a guest thread's irreversible event let go here) */
         if (!rbn_can_run(key + 1)) {
@@ -2744,13 +2904,16 @@ static void net_step(Cpu *c, u64 frame) {
             double w0 = now_ms(), last = w0;
             /* (10 min: two PCs a room apart, started by one person; but a player heard from this fight and quiet for
              * NET_GONE_MS, or whose fight is over, is gone and waited for no more: rb_net - v0.9) */
+            int noted = 0;
             while (!rbn_can_run(key + 1) && now_ms() - w0 < 600000) {
                 Sleep(1);
                 net_receive(key);
                 if (now_ms() - last > 16) { net_send(key); last = now_ms(); }   /* (our pads and acks again: the peer may be waiting too) */
                 io_beat();   /* (SSBU_RB_IO_BARRIER: waiting for late pads, not blocked) */
                 net_gone_check(key, now_ms() - w0);
+                if (!noted && now_ms() - w0 > 1000 && net_wait_note_on()) { noted = 1; net_wait_note(key, 1); }   /* (SSBU_RB_WAIT_NOTE) */
             }
+            if (noted) net_wait_note(key, 0);
             net_wait_ms += now_ms() - w0;
             if (!rbn_can_run(key + 1)) fprintf(stderr, "[rb] net mode: no pads from the peer for 10 min (logic frame %u): going on with guesses\n", key);
         }
@@ -2976,6 +3139,7 @@ static int net_pad_for(u32 id, u32 key, u64 *buttons, i32 *lx, i32 *ly, i32 *rx,
         RbnPad l = {*buttons, (int16_t)*lx, (int16_t)*ly, (int16_t)*rx, (int16_t)*ry, (int16_t)*lt, (int16_t)*rt};
         net_live_pad = rbn_rest(l);
     }
+    if (net_mode == 2 && (int)id == net_local && rb_fast <= 0) net_early_send(key);   /* (SSBU_RB_EARLY_SEND) */
     if ((int)id >= (net_mode == 2 ? net_n : 2)) return 0;
     RbnPad p = net_mode == 2 ? rbn_get((int)id, key, NULL) : id == 0 ? net_pad(0, key) : rbn_get(1, key, NULL);
     {   /* (tests, #389: SSBU_RB_TEST_SPLIT=<logic frame>[,<frames>]: on player 1's game, those frames
@@ -3032,7 +3196,8 @@ static void net_hello_send(void) {
             if (!hs_join_id) { LARGE_INTEGER t; QueryPerformanceCounter(&t); hs_join_id = net_mix((u64)t.QuadPart, (u64)GetCurrentProcessId()) | 1; }
             h.seed = hs_join_id;
         }
-        if (net_local == 0 && hs_delay_ready) h.input_delay = net_delay + 1;
+        if (net_local == 0 && hs_delay_ready) { h.input_delay = net_delay + 1; h.delay_how = net_delay_how; }
+        if (auto_v5_on()) h.cost = 1 + auto_v5_bump();   /* (0.6.0 Auto v5: what this PC's rollback cost adds, for the host) */
         u64 now = now_us();
         h.t = now;
         if (hs_peer_t[p]) { h.echo = hs_peer_t[p]; h.hold = (u32)(now - hs_peer_t_at[p]); }
@@ -3085,8 +3250,27 @@ static void net_hello(int now) {
                 }
                 char t[200] = ""; size_t k = 0;
                 for (int p = 1; p < net_n; p++) k += snprintf(t + k, sizeof t - k, "%s player %d %.1f ms", p > 1 ? "," : "", p + 1, hs_rtt_min[p]);
-                fprintf(stderr, "[rb] handshake: round trips (the least of %d over 5 s or more):%s; the longest %.1f ms: input delay %d\n", HS_RTT_SAMPLES, t, worst, net_delay);
-            } else fprintf(stderr, "[rb] handshake: input delay %d (set)\n", net_delay);
+                fprintf(stderr, "[rb] handshake: round trips (the least of %d over 5 s or more):%s; the longest %.1f ms: input delay %d%s\n", HS_RTT_SAMPLES, t, worst, net_delay,
+                        auto_v5_on() ? " by the 0.5.x rule (Auto v5 below)" : " (0.5.x rule: SSBU_RB_AUTO_DELAY_V5=0)");
+                if (auto_v5_on()) {   /* (0.6.0) Auto v5, SSBU Arena's rule (above auto_v5_on) */
+                    long eff_worst = 0; int bump = auto_v5_bump(), bump_own = bump; char u[240] = ""; size_t ku = 0;
+                    for (int p = 1; p < net_n; p++) {
+                        int kk = hs_rtt_ring_n[p] < RBAD_V3_WINDOW ? hs_rtt_ring_n[p] : RBAD_V3_WINDOW;
+                        long p90 = rbad_p90_us(hs_rtt_ring[p], kk), p50 = rbad_p50_us(hs_rtt_ring[p], kk);
+                        if (p90 < 0) p90 = (long)(hs_rtt_min[p] * 1000.0 + 0.5);
+                        long eff = rbad_v4_eff_us(p50, p90); if (eff > eff_worst) eff_worst = eff;
+                        int pc = hs_peer_cost[p] >= 1 ? hs_peer_cost[p] - 1 : -1; if (pc > bump) bump = pc;
+                        ku += snprintf(u + ku, sizeof u - ku, "%s player %d p50 %.1f p90 %.1f ms (%d), cost +%s", p > 1 ? ";" : "", p + 1, p50 / 1000.0, p90 / 1000.0, kk,
+                                       pc < 0 ? "? (an older game)" : pc == 0 ? "0" : pc == 1 ? "1" : "2");
+                        if (ku >= sizeof u) ku = sizeof u - 1;
+                    }
+                    int v4 = rbad_v4_frames(eff_worst, 1000), old = net_delay;
+                    net_delay = rbn_auto_v5_delay(eff_worst, bump, old);   /* (hle_rb_net.c: never under the 0.5.x rule, 8-9 from ~259 ms) */
+                    fprintf(stderr, "[rb] handshake: input delay Auto v5 (SSBU Arena's rule, SSBU_RB_AUTO_DELAY_V5=1):%s; covered %.1f ms -> v4 %d, + %d for the rollback cost (this PC +%d) -> %d (at most %d%s)\n",
+                            u, eff_worst / 1000.0, v4, bump, bump_own, net_delay, RBAD_V4_MAX, old > v4 + bump && old > RBAD_V4_MAX ? ", the 0.5.x rule's higher delay kept" : "");
+                }
+                net_delay_how = NET_DELAY_AUTO;
+            } else { fprintf(stderr, "[rb] handshake: input delay %d (set)\n", net_delay); net_delay_how = NET_DELAY_FIXED; }
             hs_delay_ready = 1;
         }
     }
@@ -3109,7 +3293,7 @@ static void net_hello(int now) {
         if (net_local > 0 && h.player == 0 && h.seed && h.seed != hs_seed && h.input_delay) {
             int was = net_delay;
             hs_seed = h.seed; hs_agreed = 1;
-            net_delay = h.input_delay - 1; hs_delay_ready = 1;
+            net_delay = h.input_delay - 1; hs_delay_ready = 1; net_delay_how = h.delay_how;
             if (h.players >= 2 && h.players <= RBN_PLAYERS) net_n = h.players;   /* (M7: how many play, from the host) */
             if (net_local >= net_n) fprintf(stderr, "[rb] handshake: the host plays %d players, but this PC is set up as player %d: start it as player 2-%d\n",
                                             net_n, net_local + 1, net_n);
@@ -3619,7 +3803,44 @@ static double pre_peer_ms[RBN_PLAYERS];   /* (when it last moved) */
 static double pre_waited_ms;
 static long long pre_waits;
 static u32 pre_logic0, pre_logic_last;   /* (the logic frame at the set-up, and on the last frame before the fight) */
+/* ---- (0.5.5) SSBU_RB_DCDEFER_PRE (on unless 0; with SSBU_RB_DCDEFER on): from the copy at the set-up ----
+ * kernel.c's SSBU_RB_DCDEFER (#632) keeps what the game gives back (UnmapPhysicalMemory) committed during an online
+ * rollback fight, so a thread a load does not put back never reads a page gone from under it. It was turned on at
+ * the fight's start only, and the copies before the fight (net_pre_fight: the whole copy at the set-up, then one
+ * every PRE_EVERY frames through the loading, the entrances and the countdown) are taken by the rollback's copy
+ * threads while the guest's threads run: a report of 0.5.4 (no mods) had a copy thread read a page a guest thread
+ * had given back 14 ms before, at "before the fight: frame 30". Now it is on from that set-up copy: the fight that
+ * follows takes it over and turns it off at its end as before (its line counts the pages of both); a set-up no
+ * fight follows (another set-up, a sudden death's hold ended, a fight without rollback) lets them go then. 0: from
+ * the fight's start only, as 0.5.4. */
+static int dcd_pre_on;   /* (turned on by the set-up's copy, no fight has taken it over yet) */
+static int dcd_pre_mode(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("SSBU_RB_DCDEFER_PRE"); v = !(e && *e == '0'); }
+    return v;
+}
+static void dcd_pre_start(void) {
+    if (!dcd_pre_mode() || dcd_pre_on || S.in_fight) return;
+    void kernel_rb_defer_fight(int on);
+    kernel_rb_defer_fight(1);
+    dcd_pre_on = 1;
+    fprintf(stderr, "[rb] before the fight: what the game gives back is kept committed from the set-up's copy on (SSBU_RB_DCDEFER_PRE)\n");
+}
+/* (the fight's start) deferred: the fight keeps it on and ends it; else (a fight with no rollback) let go now */
+static void dcd_pre_fight(int deferred) {
+    if (!dcd_pre_on) return;
+    dcd_pre_on = 0;
+    if (!deferred) { void kernel_rb_defer_fight(int on); kernel_rb_defer_fight(0); }
+}
+static void dcd_pre_drop(const char *why) {
+    if (!dcd_pre_on || S.in_fight) return;
+    dcd_pre_on = 0;
+    fprintf(stderr, "[rb] before the fight: %s with no fight: what was kept committed since the set-up is let go\n", why);
+    void kernel_rb_defer_fight(int on);
+    kernel_rb_defer_fight(0);
+}
 static void net_pre_reset(void) {
+    dcd_pre_drop("a new set-up");
     pre_done = 0; pre_quiet = 0; pre_frames = 0; memset(ready_from, 0, sizeof ready_from); all_ready = 0;
     for (int p = 0; p < RBN_PLAYERS; p++) { pre_peer[p] = -1; pre_peer_ms[p] = 0; }
     pre_waited_ms = 0; pre_waits = 0;
@@ -3768,6 +3989,7 @@ static void net_pre_fight(Cpu *c, u64 frame) {
     if (!barrier) {
         void rb_ring_drop(void);
         if (pre_frames == 1) {
+            dcd_pre_start();   /* (before the copy: its threads read while the guest's run, SSBU_RB_DCDEFER_PRE) */
             double t0 = now_ms();
             rb_save_tag = 0xFFFFFFFFu;
             int saved = rb_save(c, frame);
@@ -3807,6 +4029,7 @@ static void net_pre_fight(Cpu *c, u64 frame) {
                 pre_quiet == PRE_QUIET ? ": loading done" : "");
     if (pre_quiet < PRE_QUIET) return;
     pre_done = 1;
+    dcd_pre_start();   /* (SSBU_RB_DCDEFER_PRE: before the copy) */
     /* (1) the whole copy, here at the end of loading */
     double t0 = now_ms();
     rb_save_tag = 0xFFFFFFFFu;   /* (no fight frame's: let go at once anyway) */
@@ -3879,10 +4102,18 @@ static void net_left_send(void) {
     size_t k = rbn_left_build(out, sizeof out, &l);
     for (int i = 0; k && i < 3; i++) rbl_send(out, (int)k);
 }
+static double net_gone_last_check;   /* (net_gone_check's last check; net_gone_reset starts it again with each fight) */
 static double net_fight_t0;   /* (v0.9.3: when this fight began here: a player never heard from in it is gone after NET_SILENT_MS) */
 static int net_pre_left_pending;
 static void net_gone_reset(void) {
     net_fight_t0 = now_ms();
+    /* (0.5.5, SSBU_RB_WAIT_NOTE, at net_wait_say) the last check was the previous fight's (or an earlier wait's): the time
+     * since then is no stall of this fight. Kept, the first check of the fight took the whole time between the two (49 s
+     * to 36 min in the freeze reports of 25-30/11) as this game's own stall and moved net_fight_t0 and every player's last
+     * heard on by it: a player whose game never began the fight was waited for that much longer than NET_SILENT_MS, at
+     * fight frame 7, with no picture and nothing on the screen. Now the stall clock starts at the fight's start (a stall
+     * of this game after it is still not counted against the others). */
+    if (net_wait_note_on()) net_gone_last_check = net_fight_t0;
     rb_hist_n = 0;
     {   /* (v0.9.6, diagnostics: the main thread's floating-point mode and the processor, to set beside the other PC's) */
         int r[4]; char brand[49] = "";
@@ -3899,6 +4130,7 @@ static void net_gone_reset(void) {
     net_self_cut = 0;
     memset(net_pads_heard_ms, 0, sizeof net_pads_heard_ms);
     memset(net_gone_shown, 0, sizeof net_gone_shown);
+    memset(net_gone_dump_late, 0, sizeof net_gone_dump_late);
     memset(net_gone_why, 0, sizeof net_gone_why);
     net_pre_left_pending = 1;   /* (applied by the fight's first check of who is gone: net_gone_check) */
 }
@@ -3913,7 +4145,7 @@ static DWORD WINAPI net_gone_box(LPVOID text) {   /* (its own thread: the game g
 static void net_gone_mark(int p, u32 after, const char *why) {
     if (p < 0 || p >= net_n || p == net_local) return;
     if (net_gone_after[p] && net_gone_after[p] <= after) return;   /* (the earliest cutoff heard holds, as in rb_net) */
-    rbn_gone(p, after ? after : 1, ld32(LOGIC_FRAME));
+    rbn_gone(p, after, ld32(LOGIC_FRAME));   /* (0: before its first pad) */
     net_gone_after[p] = rbn_gone_after(p); if (!net_gone_why[p]) net_gone_why[p] = why;
     fprintf(stderr, "[rb] net mode: player %d is gone from this fight (%s) after logic frame %u; this game is at %u\n",
             p + 1, why, net_gone_after[p], ld32(LOGIC_FRAME));
@@ -3926,6 +4158,13 @@ static void net_gone_mark(int p, u32 after, const char *why) {
                 net_pads_heard_ms[p] > 0 ? (now_ms() - net_pads_heard_ms[p]) / 1000 : -1.0);
         { void rbl_relay_report(void); rbl_relay_report(); }
     }
+    /* (a LEFT is what every game sends as its fight ends: with rollback one game ends a frame or a few before the
+     * other, so at a normal end the other game hears it just before its own last frame, and each such match wrote a
+     * "player N lost: they left the fight" report - most of those in the players' reports, 26-30/11. Its report is
+     * written once this fight goes on past their end (net_gone_show), as the box. SSBU_RB_LEFT_REPORT_NOW=1: at once) */
+    static int now_dump = -1;
+    if (now_dump < 0) { const char *e = getenv("SSBU_RB_LEFT_REPORT_NOW"); now_dump = e && *e == '1'; }
+    if (why == NET_LEFT_WHY && !now_dump) { net_gone_dump_late[p] = 1; return; }
     char why_all[160]; snprintf(why_all, sizeof why_all, "player %d lost: %s", p + 1, why);
     rb_keep_dump(why_all);
 }
@@ -3938,6 +4177,11 @@ static void net_left_for(int p, u32 after) {   /* (the host: a joiner it gave up
 static void net_gone_show(int p) {   /* (once this game's fight runs on past the gone player's: not at a normal end) */
     if (net_gone_shown[p]) return;
     net_gone_shown[p] = 1;
+    if (net_gone_dump_late[p]) {   /* (its report, held back at the LEFT: net_gone_mark) */
+        net_gone_dump_late[p] = 0;
+        char why_all[160]; snprintf(why_all, sizeof why_all, "player %d lost: %s", p + 1, net_gone_why[p] ? net_gone_why[p] : NET_LEFT_WHY);
+        rb_keep_dump(why_all);
+    }
     fprintf(stderr, "[rb] net mode: this fight went on past player %d's end: the box shown\n", p + 1);
     static char text[768];
     snprintf(text, sizeof text,
@@ -3948,7 +4192,8 @@ static void net_gone_show(int p) {   /* (once this game's fight runs on past the
     if (h) CloseHandle(h);
 }
 /* (this game cut off from the others in the fight - the host gone, or the host gave up on it: the game's own penalty
- * record for a disconnection is left as it is at the match's end, hle_online_delay.c penalty_settle) */
+ * record for a disconnection is left as it is at the match's end, hle_online_delay.c penalty_settle - with
+ * SSBU_NET_PENALTY=game only: by default the online ban is off and no record is kept) */
 int rb_online_self_cut(void) { return net_self_cut; }
 static void net_all_gone(const char *why) {   /* (a joiner without the host: every other player's pads came through it) */
     net_self_cut = 1;
@@ -3968,7 +4213,7 @@ static int net_left_take(const u8 *buf, int len) {
         return 1;
     }
     if (l.player == net_local) net_all_gone("the host stopped waiting for this game");   /* (it gave up on us: we are out) */
-    else net_gone_mark(l.player, l.frame, "they left the fight or lost their connection");
+    else net_gone_mark(l.player, l.frame, NET_LEFT_WHY);
     return 1;
 }
 /* (each frame of a fight) a player silent NET_GONE_MS is gone: the host decides for the joiners and tells every game the
@@ -3979,14 +4224,14 @@ static void net_gone_check(u32 key, double waited_ms) {
     /* (a stall of this game's own - a long frame, a loading hitch, this game's logic held - is not the others' silence:
      * the time since the last check, past 1 s, is not counted against them; brawlonline.net's GekkoNet fix of the same,
      * where a stall on one PC dropped a healthy peer. Their messages wait in the link's queue meanwhile) */
-    static double last_check;
+    double last_check = net_gone_last_check;
     if (last_check > 0 && now - last_check > 1000) {
         double gap = now - last_check;
         for (int p = 0; p < net_n && p < RBN_PLAYERS; p++) if (net_pads_heard_ms[p] > 0) net_pads_heard_ms[p] += gap;
         if (net_fight_t0 > 0) net_fight_t0 += gap;
         fprintf(stderr, "[rb] net mode: this game stalled %.1f s between two checks: not counted as the others' silence\n", gap / 1000);
     }
-    last_check = now;
+    net_gone_last_check = now;
     if (net_pre_left_pending) {   /* (round 4: who gave up on this game while it loaded) */
         net_pre_left_pending = 0;
         if (net_local >= 0 && pre_left[net_local]) net_all_gone("the host began the fight without this game (it loaded too long)");
@@ -4013,7 +4258,7 @@ static void net_gone_check(u32 key, double waited_ms) {
                 for (int i = 0; k && i < 3; i++) rbl_send(out, (int)k);
             }
         }
-        if (net_gone_after[p] && waited_ms > 3000 && rbn_remote_newest(p) < net_gone_after[p]) {
+        if (net_gone_after[p] && waited_ms > 3000 && !rbn_gone_known(p) && rbn_remote_newest(p) < net_gone_after[p]) {
             fprintf(stderr, "[rb] net mode: player %d's last pads before its cutoff (%u) never came: cut at %u instead\n",
                     p + 1, net_gone_after[p], rbn_remote_newest(p));
             net_gone_mark(p, rbn_remote_newest(p), net_gone_why[p]);
@@ -4096,6 +4341,7 @@ static void sd_hold_arm(Cpu *c) {
 static void sd_hold_end(const char *why) {
     sd_holding = 0;
     net_countdown = 0;
+    dcd_pre_drop("a sudden death's hold ended");
     fprintf(stderr, "[rb] sudden death: %s: the match is over\n", why);
     online_restore();
     if (net_mode == 2) net_left_send();
@@ -4411,6 +4657,7 @@ static void savestates(Cpu *c, u64 frame) {
     if (net_mode == 2 && !S.in_fight && net_online && !online_match) online_here();
     if (net_mode == 2 && !S.in_fight) net_seed_global("menus");
     if (net_mode == 2 && !S.in_fight && frame % 30 == 0) { void online_penalty_watch(const char *where); online_penalty_watch("menus"); }   /* (hle_online_delay.c) */
+    if (net_mode == 2 && !S.in_fight) { void online_penalty_test(Cpu *c); online_penalty_test(c); }   /* (hle_online_delay.c: SSBU_NET_PENALTY_TEST) */
     /* (net mode, from a match set-up until the fight: each frame waits for the game's other threads to be at a
      * wait - loading done - up to SSBU_RB_NET_SETTLE_MS (default 500). The fighters' entrances begin once their
      * files are loaded, checked each frame, so the frame they began on followed each PC's disk: the slower PC
@@ -4547,6 +4794,7 @@ static void frame_end_after(Cpu *c, const u64 args[8], void *ctx) {
     (void)c; (void)ctx;
     u64 p1 = args[0], p3 = args[2];   /* (as the game called it) */
     seg_fe_out = now_ms();
+    quit_held_tick(c);   /* (SSBU_QUIT_NOERR: an error held for the opponent-quit notice, below) */
     /* (net mode: outside fights too: the entrance and the countdown before "GO" run on logic frames as well,
      * and a slower PC caught up there with extra ones: two PCs began the fight a frame apart, animations and
      * an idle variant's random draw out of step (twopc3: Kazuya's wait motion at frame 63 on one PC, 64 on the
@@ -4818,6 +5066,8 @@ int net_recent_peers(u32 *out, int max, u32 within_ms);   /* (net.h) */
 #define ONLINE_WAIT_MAX_MS 45000.0   /* (the wait while the other game's rollback is heard: online_setup) */
 #define ONLINE_HEARD_MS 3000.0
 static int online_match;   /* (the match set up now is an Online one played with rollback) */
+static u32 online_peer_ip;   /* (the other game's address, a 1-on-1 match's: the opponent-quit notice, quit_watch) */
+static volatile LONG quit_gen;   /* (its watch: a new one, or this game's results over, ends the one under way) */
 static int online_lw;      /* (... and a Local Wireless room's, not a Quickplay one: online_restore) */
 static double online_agreed_ms;   /* (when its handshake agreed: the match's length for the lobby's count) */
 static int online_reported;       /* (reported to the lobby: the Online step's "over" that follows is not reported again) */
@@ -4851,6 +5101,18 @@ int rb_online_match_now(void) { return net_mode == 2 && net_online && online_mat
 /* (ipc_vi.c, low_latency's hold) a fight of net mode under way - Online, a relay's or a direct link's - with no run-ahead:
  * the frames before its first safe point and after its end are left out (rb_on is fixed at boot, the hold follows this) */
 int rb_net_fight_now(void) { return net_mode == 2 && net_armed && S.in_fight && !ra_engaged; }
+/* (gpu_overlay.c, the render thread, twice a second) the ping overlay's numbers: players 0 outside an online rollback fight */
+int rb_net_ping_view(NetPingView *v) {
+    memset(v, 0, sizeof *v);
+    int local = net_local, n = net_n;
+    if (!(net_mode == 2 && net_armed && S.in_fight) || local < 0 || n < 2) return 0;
+    if (n > NET_PING_PLAYERS) n = NET_PING_PLAYERS;
+    if (local >= n) return 0;
+    double t = now_ms();
+    v->players = n; v->local = local; v->delay = net_delay; v->delay_how = net_delay_how;
+    for (int p = 0; p < NET_PING_PLAYERS; p++) v->ms[p] = p >= n || p == local ? -2 : net_ping_shown(&ping_hist[p], t);
+    return n;
+}
 static void online_fight_start(void) {
     if (!online_match) return;
     u64 impl = fm_impl();
@@ -4903,6 +5165,7 @@ static struct {
     u32 out_lf[MS_PLAYERS];       /* the logic frame the last stock went, 0 still in */
     int end, left, stocks_end[MS_PLAYERS], place[MS_PLAYERS];
 } MS;
+static int ms_gn_ending;   /* (ms_fight_end of a fight of the game's own netcode: ms_gn_end, below) */
 static void ms_record(int idx, u64 st, u64 caller) {   /* (record_before: the panel as the game left it) */
     if (idx == 0 && caller == MATCH_SETUP_CALLER) MS.armed = 1;
     else if (idx == 0) MS.armed = MS.in_match = 0;   /* (another screen's records - the controls screen's test fight: no match's) */
@@ -4949,6 +5212,7 @@ static void ms_fight_start(void) {
             k += (size_t)snprintf(fs + k, sizeof fs - k, "%s%s", i ? ", " : "", results_fighter_key(MS.chara[i], key, sizeof key) ? key : "?");
         }
         fprintf(stderr, "[rb] mastery: a match's first fight: %d players (%s), %d stocks each, time limit %u frames\n", MS.n, fs, MS.stock_start, MS.limit);
+        if (online_match) mastery_tag_match_start();   /* (the results' tag: the player's points before this match, hle_mastery_tag.c) */
     } else if (MS.in_match) MS.fight_sd = 1;
     for (int i = 0; i < MS_PLAYERS; i++) { MS.st[i] = -1; MS.out_lf[i] = 0; }
 }
@@ -4979,8 +5243,21 @@ static void ms_fight_end(void) {
     ms_places(place);
     if (!MS.fight_sd) {
         int gone = -1;
-        if (net_mode == 2) for (int p = 0; p < MS.n && p < RBN_PLAYERS; p++) if (net_gone_after[p] && net_gone_shown[p]) { gone = p; break; }
+        if (net_mode == 2 && !ms_gn_ending) for (int p = 0; p < MS.n && p < RBN_PLAYERS; p++) if (net_gone_after[p] && net_gone_shown[p]) { gone = p; break; }
         int timeout = MS.limit > 0 && lf + 2 >= MS.limit;
+        /* (the time limit as the end: the logic frame at the fight's end was 4 to 99 frames short of the limit in the players'
+         * logs - 8925..8996 of 9000, 10701..10796 of 10800 - so time-outs, and the sudden deaths after them, were said
+         * "left" with nobody named, a report the lobby refused (30/11: 9% of Quickplay reports, the whole match lost for
+         * mastery). With nobody gone and the fight's end near the limit (a 16th of it, 10 s at least: the shortfall grows
+         * with the match), a time match's fight (no stocks) or a stock fight ending with 2+ players' stocks read and left
+         * ends by the clock: a player who quits early is still "left" with nobody named, as before.
+         * SSBU_MASTERY_TIME_END=0: as 0.5.4) */
+        static int time_end = -1;
+        if (time_end < 0) { const char *e = getenv("SSBU_MASTERY_TIME_END"); time_end = !(e && *e == '0'); }
+        if (time_end && !timeout && gone < 0 && MS.limit > 0) {
+            u32 slack = MS.limit / 16 > 600 ? MS.limit / 16 : 600;
+            if (lf + slack >= MS.limit && (MS.stock_start == 0 || (read && alive >= 2))) timeout = 1;
+        }
         MS.left = -1;
         if (gone >= 0) { MS.end = MASTERY_END_LEFT; MS.left = gone; }
         else if (MS.stock_start > 0 && read && alive <= 1) MS.end = MASTERY_END_NORMAL;
@@ -4999,6 +5276,41 @@ static void ms_fight_end(void) {
         k += (size_t)snprintf(t + k, sizeof t - k, "%sP%d %d stocks (last at %u) place %d", i ? ", " : "", i + 1, MS.st[i], MS.out_lf[i], MS.place[i]);
     fprintf(stderr, "[rb] mastery: %s over at logic frame %u: %s; the match: end %s, left P%d (0 none)\n", MS.fight_sd ? "the sudden death" : "the fight",
             lf, t, END[MS.end], MS.left + 1);
+}
+/* (#686) An Online match rollback left to the game's own netcode (3 or more players, or the other game's rollback off):
+ * its fight read here too, as rollback's (ms_sample from the safe point; nothing written), from the fighters' flag on while
+ * the Online step plays the match (hle_online_delay.c online_gn_match_now) to its end; hle_online_delay.c's end of that
+ * match (the scene's, code 1) takes the result for its report. Rollback's net_gone_* say nothing of that match: not read.
+ * SSBU_NET_GAME_OVER=0: not read (as 0.5.8). */
+static int ms_gn;   /* (such a fight under way) */
+static void quit_watch_arm_gn(void);   /* (the opponent-quit notice for such a fight, below) */
+static void ms_gn_end(void) {
+    if (!ms_gn) return;
+    ms_gn = 0;
+    ms_gn_ending = 1;
+    ms_fight_end();
+    ms_gn_ending = 0;
+    if (MS.ready && MS.n == 2 && (MS.end == MASTERY_END_NORMAL || MS.end == MASTERY_END_TIME)) quit_watch_arm_gn();   /* (a 1-on-1 fight decided) */
+}
+static void ms_gn_frame(void) {
+    int online_gn_match_now(void);
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_NET_GAME_OVER"); on = !(e && *e == '0'); }
+    if (!on || net_mode != 2 || !net_online) return;
+    int f = !net_armed && online_gn_match_now() && fight_flag();
+    if (f && !ms_gn) {
+        ms_gn = 1;
+        fprintf(stderr, "[rb] mastery: a fight of the game's own netcode (an Online match left to it): read for its mastery\n");
+        ms_fight_start();
+    } else if (f) ms_sample();
+    else if (ms_gn) ms_gn_end();
+}
+/* (hle_online_delay.c, at the scene's end of such a match) the fight's end now if the flag is still on; -1 nothing read
+ * (no such fight, or no set-up seen), 1 decided or the time limit, 0 read and not decided (a team match, a fight cut off) */
+int rb_gn_fight_over(void) {
+    ms_gn_end();
+    if (!MS.ready) return -1;
+    return MS.end == MASTERY_END_NORMAL || MS.end == MASTERY_END_TIME;
 }
 /* The match's result for its report (net_results.h): me, this game's slot (-1: the one human panel the game built as
  * this game's own). 1 filled (and taken: one report a match), 0 nothing to say. */
@@ -5029,6 +5341,7 @@ static void online_report_match(void) {
     m.seconds = online_agreed_ms > 0 ? (int)((now_ms() - online_agreed_ms) / 1000.0) : 0;
     m.rollback = 1;
     rb_mastery_take(&m.mastery, net_local);   /* (OpenSmash mastery points: what this game saw of it) */
+    mastery_tag_match_over(&m);               /* (the results' tag: this match's points, hle_mastery_tag.c) */
     results_match_played(&m);
     online_reported = 1;
     fprintf(stderr, "[rb] online: the match goes to the lobby's count of matches played (id %016llx)\n", (unsigned long long)m.id);
@@ -5039,8 +5352,10 @@ int rb_online_match_reported(void) {
     online_reported = 0;
     return r;
 }
+static void quit_watch_arm(void);   /* (the opponent-quit notice, below) */
 static void online_restore(void) {
     if (!online_match) return;
+    quit_watch_arm();
     online_report_match();
     /* A Local Wireless room's match (#180): its results go on rollback's own set-up, every player local as in the fight.
      * With the room's set-up back (the other player a network player again) the results no longer matched the fight's
@@ -5099,11 +5414,15 @@ static void online_forget(const char *why) {
     if (!net_online) return;
     if (net_local >= 0 || online_match) fprintf(stderr, "[rb] online: %s: this game's number and players forgotten\n", why);
     rbl_relay_online_end();
+    InterlockedIncrement(&quit_gen);   /* (a watch of the opponent-quit notice under way ends: this game's results are over) */
     online_match = 0; online_reported = 0; online_agreed_ms = 0;
     net_local = -1; net_pending = 1; online_own_pad = -1;
     hs_agreed = 0; hs_seed = 0; hs_delay_ready = 0; net_delay = online_delay_set;
     memset(hs_agreed_by, 0, sizeof hs_agreed_by); memset(hs_peer_t, 0, sizeof hs_peer_t); memset(hs_peer_t_at, 0, sizeof hs_peer_t_at);
     memset(hs_rtt_min, 0, sizeof hs_rtt_min); memset(hs_rtt_t0, 0, sizeof hs_rtt_t0); memset(hs_rtt_n, 0, sizeof hs_rtt_n);
+    memset(hs_rtt_ring_n, 0, sizeof hs_rtt_ring_n); memset(hs_peer_cost, 0, sizeof hs_peer_cost);
+    for (int p = 0; p < RBN_PLAYERS; p++) net_ping_reset(&ping_hist[p]);
+    net_delay_how = NET_DELAY_UNKNOWN;
     ch_have_mine = 0; memset(ch_have_peer, 0, sizeof ch_have_peer);
     rules_have = 0; rules_id = 0; rules_chunks = 0;
 }
@@ -5137,6 +5456,207 @@ int net_match_on(void) {
  * talks to now - from the matchmaking on, through the loading - so a game whose set-up came first waits for this one's
  * (online_setup). Nothing goes out while this game talks to no other. */
 static double here_quiet_until;   /* (this game's set-up left the match to the game's own netcode: no HERE meanwhile) */
+/* (10/12) The opponent-quit notice. After a 1-on-1 Online or Local Wireless room match whose fight ended normally, the
+ * other game closing or losing its connection at or right after the last KO (a crash, its window closed, a rage quit) leaves
+ * the game's own results waiting for a player whose game is gone: ~15 s on the last frame, then the game's own connection
+ * error (in Quickplay the other card blank). Now: from the fight's end (online_restore) a thread of its own looks every
+ * 200 ms at when anything of the other game last came - its game's own traffic (hle_net.c net_heard_ago: Pia, local
+ * wireless) or rollback's messages (rbl_relay_heard_ago: the results' MENU, HERE) - and when it has been silent
+ * SSBU_QUIT_NOTICE_S seconds (default 3), the silence begun no later than SSBU_QUIT_NOTICE_LATE_S (default 20) after the
+ * fight's end, and THIS game's relay link answered within 2.5 s (net_link_heard_ms: a drop of this game's own connection is
+ * not the other's leaving), "Opponent disconnected" is shown for 15 s (quit_notice.h has the rules). A game silent before the
+ * end (the fight's own "Lost player" box) or heard past that window, this game's results over (online_forget) or 60 s:
+ * nothing. SSBU_QUIT_NOTICE=0: no watch (as 0.5.8).
+ * SSBU_QUIT_NOERR (default 1; 0 = the game's error as before): after that notice, the game's connection error queued by its
+ * fight netcode's end is not queued (quit_errq_hook): the game goes on to its results and back to the menu as after any
+ * match. Any other error, from anywhere else or at any other time, is queued as before. Read only otherwise: no state of the
+ * match or of the game is touched, nothing runs in the frame.
+ * TEST switch SSBU_TEST_QUIT_AT_END=<ms> (default off): this game ends itself that long after a match's fight is over
+ * (the other game of a pair is then the one the notice is for). */
+#include "quit_notice.h"
+void menu_toast_for(const char *text, unsigned ms);   /* (gpu_menu.c) */
+double net_heard_ago(u32 ip);   /* (hle_net.c, net.h) */
+double net_link_heard_ms(void);   /* (net_relay.c, net.h) */
+static double quit_env(const char *name, double otherwise) { const char *e = getenv(name); return e && *e ? atof(e) : otherwise; }
+static volatile LONG quit_decided;   /* (the watch under way: 0 looking, 1 decided - shown or given up) */
+static volatile LONG quit_verdict;   /* (... and how: QUIT_NOTICE_SHOW or QUIT_NOTICE_STOP) */
+static double quit_end_ms, quit_gone_end;   /* (its fight's end; that end once "Opponent disconnected" was shown, else 0) */
+static double quit_before_ms = 10000;   /* (the other game heard within this before the end, else it went before: 1.5 s for a fight of the game's own netcode) */
+static SRWLOCK quit_lock = SRWLOCK_INIT;
+/* one look (the watch's thread every 200 ms, and quit_errq_hook): QUIT_NOTICE_WAIT / SHOW / STOP; SHOW and STOP once */
+static int quit_look(LONG gen, int from_error) {
+    if (quit_gen != gen) return QUIT_NOTICE_STOP;
+    u32 ip = online_peer_ip;
+    double end = quit_end_ms, now = now_ms(), a = net_heard_ago(ip), b = rbl_relay_heard_ago(ip), ago = a < b ? a : b;
+    double last = ago < 1e11 ? now - ago : 0, link = net_link_heard_ms();
+    int r = quit_notice_step(end, last, now, quit_env("SSBU_QUIT_NOTICE_S", 3) * 1000, quit_env("SSBU_QUIT_NOTICE_LATE_S", 20) * 1000, quit_before_ms, 60000, link);
+    if (r == QUIT_NOTICE_WAIT) return r;
+    AcquireSRWLockExclusive(&quit_lock);
+    int first = quit_gen == gen && !quit_decided;
+    if (first) { quit_verdict = r; quit_decided = 1; if (r == QUIT_NOTICE_SHOW) quit_gone_end = end; }
+    ReleaseSRWLockExclusive(&quit_lock);
+    if (!first) return QUIT_NOTICE_STOP;
+    if (r == QUIT_NOTICE_SHOW) {
+        fprintf(stderr, "[rb] quit notice: nothing from the other game for %.1f s (last heard %.1f s after the fight's end; this game's relay answered %.0f ms ago)%s: \"%s\" shown\n",
+                (now - last) / 1000, (last - end) / 1000, link, from_error ? " (looked at the game's error)" : "", QUIT_NOTICE_TEXT);
+        menu_toast_for(QUIT_NOTICE_TEXT, 15000);
+    } else
+        fprintf(stderr, "[rb] quit notice: no notice: the other game %s\n", last <= 0 || last < end - quit_before_ms ? "was not heard just before the fight's end"
+                                                                   : now - end > 60000 ? "was not found gone within 60 s (or this game's link was in doubt)" : "is still up after the match");
+    return r;
+}
+static DWORD WINAPI quit_watch(LPVOID arg) {
+    LONG gen = (LONG)(INT_PTR)arg;
+    for (;;) {
+        if (quit_gen != gen) { fprintf(stderr, "[rb] quit notice: the watch ends (this game's results are over, or a new match)\n"); return 0; }
+        if (quit_decided || quit_look(gen, 0) != QUIT_NOTICE_WAIT) return 0;
+        Sleep(200);
+    }
+}
+static DWORD WINAPI quit_self(LPVOID arg) {   /* (TEST: SSBU_TEST_QUIT_AT_END) */
+    Sleep((DWORD)(INT_PTR)arg);
+    fprintf(stderr, "[rb] quit notice: TEST: this game ends itself now (SSBU_TEST_QUIT_AT_END)\n");
+    fflush(stderr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), 0);
+#else
+    ExitProcess(0);   /* (Linux, #737: the shim has no TerminateProcess; its ExitProcess is fflush + _exit) */
+#endif
+    return 0;
+}
+/* The game's network error queue (main+0x167ebf0 in 13.0.5 and 13.0.4: x0 the queue, w1 the code, w2, w3; the same code and
+ * type are queued once) and where its fight netcode calls it when the other station is gone: its end (13.0.5 main+0x16cced0 ..
+ * +0x16cd5d4; 13.0.4 0x71016cd070 .. 0x71016cd774: -0x3e1 / -0x3de), its station handler (return addresses 13.0.5
+ * main+0x16cfc0c / +0x16cfc44; 13.0.4 0x71016cfdac / 0x71016cfde4: -0x3dd; Arena run dc3, the other game closed 0.4 s after the
+ * fight's end) and main+0x16cbc9c (13.0.4 0x71016cbe3c: -0x3dd). Found by comparing the two builds' instructions. */
+#define QUIT_ERRQ 0x710167ebf0ull
+#define QUIT_FIGHT_END_LO 0x71016cced0ull
+#define QUIT_FIGHT_END_HI 0x71016cd5d4ull
+#define QUIT_STATION_GONE_1 0x71016cfc0cull
+#define QUIT_STATION_GONE_2 0x71016cfc44ull
+#define QUIT_STATION_GONE_3 0x71016cbc9cull
+static GuestFn *quit_errq_orig;
+/* (10/12 night) The hold (quit_notice.h quit_notice_hold): the station handler's error that comes before the notice is
+ * decided (~0.45 s after the fight's end, the other game already gone) is kept here, not queued; the game's thread looks at
+ * it at each frame end (quit_held_tick, from frame_end_after: the game's main thread, as the fight netcode that queued it)
+ * and drops it once "Opponent disconnected" is shown, or queues it then, as the game would have, when the notice is given
+ * up, the other game is heard again, its own link was in doubt or no decision came in time. No wait on the game's thread:
+ * a look at a count each frame while nothing is held. */
+#define QUIT_HELD_N 4
+typedef struct { u64 q, w2, w3; int code; double at; LONG gen; DWORD tid; } QuitHeld;
+static QuitHeld quit_held_e[QUIT_HELD_N];
+static volatile LONG quit_held_n;
+static int quit_hold(Cpu *c, LONG gen, int code) {
+    double now = now_ms(), link = net_link_heard_ms();
+    if (quit_gen != gen || !quit_notice_hold(now, quit_end_ms, quit_decided, code, 1, link)) return 0;
+    AcquireSRWLockExclusive(&quit_lock);
+    int k = quit_held_n, dup = 0;
+    for (int i = 0; i < k; i++) if (quit_held_e[i].code == code && quit_held_e[i].w3 == (c->x[3] & 0xff)) dup = 1;   /* (the queue takes a code and type once) */
+    if (!dup && k < QUIT_HELD_N) {
+        quit_held_e[k].q = c->x[0]; quit_held_e[k].code = code; quit_held_e[k].w2 = c->x[2] & 0xff; quit_held_e[k].w3 = c->x[3] & 0xff;
+        quit_held_e[k].at = now; quit_held_e[k].gen = gen; quit_held_e[k].tid = GetCurrentThreadId();
+        quit_held_n = k + 1;
+    }
+    ReleaseSRWLockExclusive(&quit_lock);
+    if (!dup && k >= QUIT_HELD_N) return 0;
+    fprintf(stderr, "[rb] quit notice: the game's connection error (code %d, w2 %u, w3 %u, from main+%#llx) %.2f s after the fight's end, before the notice is decided: held (this game's relay answered %.0f ms ago; thread %lu)\n",
+            code, (unsigned)(c->x[2] & 0xff), (unsigned)(c->x[3] & 0xff), (unsigned long long)(c->x[30] - 0x7100000000ull), (now - quit_end_ms) / 1000, link, (unsigned long)GetCurrentThreadId());
+    return 1;
+}
+static void quit_held_tick(Cpu *c) {   /* (the game's thread, each frame end) */
+    if (!quit_held_n) return;
+    double now = now_ms(), quiet = quit_env("SSBU_QUIT_NOTICE_S", 3) * 1000;
+    u32 ip = online_peer_ip;
+    double a = net_heard_ago(ip), b = rbl_relay_heard_ago(ip), ago = a < b ? a : b, last = ago < 1e11 ? now - ago : 0;
+    AcquireSRWLockExclusive(&quit_lock);
+    int n = quit_held_n, k = 0, m = 0, act[QUIT_HELD_N];
+    QuitHeld e[QUIT_HELD_N];
+    for (int i = 0; i < n; i++) {
+        int d = quit_held_e[i].gen != quit_gen ? QUIT_NOTICE_STOP : quit_decided ? (int)quit_verdict : QUIT_NOTICE_WAIT;
+        int r = quit_notice_held(now, quit_held_e[i].at, last, d, quiet);
+        if (r == QUIT_HELD_KEEP) quit_held_e[k++] = quit_held_e[i];
+        else { e[m] = quit_held_e[i]; act[m++] = r; }
+    }
+    quit_held_n = k;
+    ReleaseSRWLockExclusive(&quit_lock);
+    for (int j = 0; j < m; j++) {
+        const char *why = act[j] == QUIT_HELD_DROP ? "dropped: \"Opponent disconnected\" shown (SSBU_QUIT_NOERR)" : "queued now, as the game would have (the notice given up, the other game heard again, or no decision in time)";
+        fprintf(stderr, "[rb] quit notice: the held error (code %d, w2 %u, w3 %u, held %.2f s, thread %lu; this thread %lu): %s\n", e[j].code, (unsigned)e[j].w2, (unsigned)e[j].w3,
+                (now - e[j].at) / 1000, (unsigned long)e[j].tid, (unsigned long)GetCurrentThreadId(), why);
+        if (act[j] != QUIT_HELD_QUEUE || !quit_errq_orig) continue;
+        Cpu t = *c;   /* (a copy: the frame end's own registers stay as they are) */
+        t.x[0] = e[j].q; t.x[1] = (u64)(u32)e[j].code; t.x[2] = e[j].w2; t.x[3] = e[j].w3;
+        t.sp = (c->sp - 0x4000) & ~15ull; t.x[30] = 0;   /* (below the caller's frame) */
+        quit_errq_orig(&t);
+    }
+}
+static void quit_errq_hook(Cpu *c) {
+    u64 lr = c->x[30]; int code = (int)(i32)(u32)c->x[1];
+    int from_end = (lr >= QUIT_FIGHT_END_LO && lr < QUIT_FIGHT_END_HI) || lr == QUIT_STATION_GONE_1 || lr == QUIT_STATION_GONE_2 || lr == QUIT_STATION_GONE_3;
+    if (from_end) {
+        const char *e = getenv("SSBU_QUIT_NOERR");
+        LONG gen = quit_gen;
+        if (!quit_decided && quit_end_ms > 0) quit_look(gen, 1);   /* (the error may come before the watch's next look) */
+        double gone;
+        AcquireSRWLockShared(&quit_lock); gone = quit_gen == gen ? quit_gone_end : 0; ReleaseSRWLockShared(&quit_lock);
+        if (!(e && *e == '0') && quit_notice_drop_error(now_ms(), gone, code, from_end)) {
+            fprintf(stderr, "[rb] quit notice: the game's connection error after the match (code %d, w2 %u, w3 %u) not queued: the opponent disconnected after the fight's normal end (SSBU_QUIT_NOERR)\n",
+                    code, (unsigned)(c->x[2] & 0xff), (unsigned)(c->x[3] & 0xff));
+            return;
+        }
+        if (!(e && *e == '0') && quit_hold(c, gen, code)) return;   /* (held: the notice not decided yet; quit_held_tick) */
+    }
+    {   static LONG n; if (InterlockedIncrement(&n) <= 20) fprintf(stderr, "[rb] the game queues a network error: code %d, w2 %u, w3 %u, from main+%#llx%s\n", code,
+                                                                (unsigned)(c->x[2] & 0xff), (unsigned)(c->x[3] & 0xff), (unsigned long long)(lr - 0x7100000000ull), from_end ? " (its fight netcode's end)" : ""); }
+    quit_errq_orig(c);
+}
+static void quit_errq_install(void) {   /* (once, at the first online match's set-up: before any fight's end) */
+    static LONG done;
+    const char *e = getenv("SSBU_QUIT_NOTICE"), *k = getenv("SSBU_QUIT_NOERR");
+    if ((e && *e == '0') || (k && *k == '0') || InterlockedExchange(&done, 1)) return;
+    u64 o = rt_hook_function(QUIT_ERRQ, rt_native(quit_errq_hook, "the game's network error queue (SSBU_QUIT_NOERR)"));
+    if (o) quit_errq_orig = rt_lookup(o);
+    fprintf(stderr, "[rb] quit notice: the game's network error queue %s (SSBU_QUIT_NOERR)\n", o && quit_errq_orig ? "watched" : "NOT watched: its error stays as before");
+}
+static void quit_watch_arm(void) {
+    {   const char *t = getenv("SSBU_TEST_QUIT_AT_END");
+        if (t && *t) { HANDLE h = CreateThread(NULL, 0, quit_self, (LPVOID)(INT_PTR)atoi(t), 0, NULL); if (h) CloseHandle(h); } }
+    const char *e = getenv("SSBU_QUIT_NOTICE");
+    if (e && *e == '0') return;
+    LONG gen = InterlockedIncrement(&quit_gen);
+    AcquireSRWLockExclusive(&quit_lock); quit_decided = 0; quit_gone_end = 0; quit_end_ms = 0; quit_before_ms = 10000; ReleaseSRWLockExclusive(&quit_lock);
+    int p = 1 - net_local;
+    if (net_n != 2 || net_local < 0 || net_local > 1 || !online_peer_ip) return;   /* (1-on-1 only) */
+    if (net_self_cut || (net_gone_after[p] && net_gone_shown[p])) {
+        fprintf(stderr, "[rb] quit notice: no watch: the other game was gone before this fight's end (its box said so)\n");
+        return;
+    }
+    quit_end_ms = now_ms();
+    HANDLE h = CreateThread(NULL, 0, quit_watch, (LPVOID)(INT_PTR)gen, 0, NULL);
+    if (h) CloseHandle(h);
+    fprintf(stderr, "[rb] quit notice: watching the other game's messages after the fight (SSBU_QUIT_NOTICE; its connection error dropped then: %s)\n",
+            quit_errq_orig ? "yes" : "no");
+}
+/* (#686 + the notice) A 1-on-1 Online fight of the GAME'S OWN netcode (the other game's rollback off) decided normally or by
+ * the clock (ms_gn_end, on the game's thread): the same watch and the same hold. The other game is only its game's own traffic
+ * (Pia, through the relay: net_heard_ago), every frame while its session lives, also on the results; heard within 1.5 s before
+ * the fight's end (a game gone mid-fight is not this). Its error queued during the fight is never held (only after the end). */
+static void quit_watch_arm_gn(void) {
+    const char *e = getenv("SSBU_QUIT_NOTICE");
+    if (e && *e == '0') return;
+    u32 ips[8];
+    int n = net_recent_peers(ips, 8, 3000);
+    LONG gen = InterlockedIncrement(&quit_gen);
+    AcquireSRWLockExclusive(&quit_lock); quit_decided = 0; quit_gone_end = 0; quit_end_ms = 0; quit_before_ms = 1500; ReleaseSRWLockExclusive(&quit_lock);
+    if (n != 1) { fprintf(stderr, "[rb] quit notice: no watch: %d other games heard at this fight's end (the game's own netcode)\n", n); return; }
+    online_peer_ip = ips[0];
+    quit_errq_install();   /* (SSBU_QUIT_NOERR: once; already there if this match's set-up got as far) */
+    quit_end_ms = now_ms();
+    HANDLE h = CreateThread(NULL, 0, quit_watch, (LPVOID)(INT_PTR)gen, 0, NULL);
+    if (h) CloseHandle(h);
+    fprintf(stderr, "[rb] quit notice: watching the other game's traffic after a fight of the game's own netcode (SSBU_QUIT_NOTICE; its connection error held and dropped then: %s)\n",
+            quit_errq_orig ? "yes" : "no");
+}
 static void online_here(void) {
     static double last;
     double t = now_ms();
@@ -5174,8 +5694,14 @@ static int online_setup_try(u64 st) {
     int own = ld32(st + 0x78) == 0 && !ld8(st + 0x451) ? 0 : 1;   /* (player 1's panel is this game's own, or the network player's) */
     ips[1 - own] = seen[0];
     net_n = 2;
-    if (!rbl_relay_online(own, net_n, ips)) return 0;
+    if (!rbl_relay_online(own, net_n, ips)) {
+        fprintf(stderr, "[rb] online: %s: the rollback link could not take this match's players (the link is %s): the game's own netcode plays it\n",
+                what, rbl_relay ? "open" : "not open");
+        return 0;
+    }
     net_local = own; net_pending = 0;
+    online_peer_ip = seen[0];   /* (the opponent-quit notice: quit_watch) */
+    quit_errq_install();   /* (SSBU_QUIT_NOERR) */
     if (own == 0) rbl_players(net_n);
     fprintf(stderr, "[rb] online: %s (melee mode %u): this game is player %d; waiting for the other game's rollback (up to %.0f s)\n",
             what, mode, own + 1, ONLINE_WAIT_MS / 1000);

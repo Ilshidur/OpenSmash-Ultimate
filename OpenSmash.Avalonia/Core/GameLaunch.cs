@@ -18,6 +18,8 @@ public static partial class GameLaunch
         Action? ready, CancellationToken cancellation)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+        // (0.6.0) the save completed while the game is still closed (CompleteSave.cs; config/complete_save.txt, SSBU_COMPLETE_SAVE)
+        if (command.WorkingDirectory is { Length: > 0 } root) CompleteSave.Apply(root);
         if (nativeLog != null) { Directory.CreateDirectory(Path.GetDirectoryName(nativeLog)!); File.WriteAllText(nativeLog, ""); }
         using var child = OperatingSystem.IsWindows() ? StartWindows(command, logPath) : StartUnix(command, logPath);
         bool opened = false;
@@ -61,6 +63,8 @@ public static partial class GameLaunch
         foreach (string arg in command.Arguments) info.ArgumentList.Add(arg);
         foreach (var entry in original.Environment) info.Environment[entry.Key] = entry.Value;
         foreach (string key in Commands.ClearedGameVariables) info.Environment.Remove(key);
+        // (what this start sets itself comes after the inherited ones are cleared: Host / Join, SSBU_PRIVATE_PLAY)
+        if (command.Environment != null) foreach (var entry in command.Environment) info.Environment[entry.Key] = entry.Value;
         info.Environment["OPENSMASH_GAME_LOG"] = log;
         return new Child(Process.Start(info) ?? throw new IOException("The game process could not start."));
     }

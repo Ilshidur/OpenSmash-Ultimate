@@ -90,6 +90,9 @@ class Owners(unittest.TestCase):
             self.assertIn(a, m, 'a jemalloc entry point (13.0.5)')
         self.assertIn('rb_map_install();', fs, 'hooked once the RomFS is mounted')
         self.assertIn('getenv("SSBU_RB_MAP")', m, 'SSBU_RB_MAP=0: no hooks, every page in')
+        # (0.5.6) off unless SSBU_RB_MAP=1 or the census: the hooks cost offline play in a game started online
+        self.assertIn("if (!rb_on || (e && *e == '0') || (!(e && *e) && !census_asked)) {", m)
+        self.assertIn("int census_asked = cz && *cz && *cz != '0';", m)
         self.assertIn('getenv("SSBU_RB_MAP_SKIP")', m)
         self.assertIn('getenv("SSBU_RB_MAP_CENSUS")', m)
         self.assertIn('{0x7103816ef4ull, 0},', m, "the graphics module's 16 MB buffers")
@@ -115,6 +118,17 @@ class Owners(unittest.TestCase):
         self.assertIn('if (after != before) InterlockedIncrement(&rb_map_gen);', m)
         # the caller's frame record is read only where memory is committed
         self.assertIn('&& readable8(fp + 8))', m)
+        # ... on the alias area's stacks too (job workers' and fibers' stacks are jemalloc blocks)
+        self.assertIn('fp >= c->sp && fp - c->sp < 0x10000', m, 'only just above the live stack pointer')
+
+    def test_third_site_and_census(self):
+        m, state = src('hle_rb_map.c'), src('hle_rb_state.c')
+        self.assertIn('{0x71037612a8ull, 0x710007e574ull},', m, "rt_big3's third allocation function, both callers seen in 13.0.5")
+        self.assertIn('{0x71037612a8ull, 0x7100081980ull},', m)
+        # the census: pages wholly inside one block, and the written count in compare mode (SSBU_RB_SM_CMP, the default)
+        self.assertIn('if (best == 0x1000) { x->whole++;', m)
+        self.assertIn('int st = !sk && (sm_cmp > 0 || (sm_steady[wi] & m) != 0);', state)
+        self.assertIn('&& lr2_wanted(lr)', m, 'the alias stacks: only where the caller decides something')
 
 
 class RunAhead(unittest.TestCase):

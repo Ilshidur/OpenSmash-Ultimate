@@ -15,7 +15,9 @@ the game, and the audit checks that every file of a release holds none of it eit
                                                                     DIST/opensmash-release.json and DIST/SHA256SUMS from the
                                                                     files in DIST (OpenSmash.exe, the Linux and macOS
                                                                     launchers OpenSmash-<os>-<arch>.tar.gz,
-                                                                    opensmash-runtime-*.zip)
+                                                                    opensmash-runtime-*.zip, RecompLauncher's
+                                                                    OpenSmash-vV-Windows-x64.zip: in SHA256SUMS only;
+                                                                    opensmash-fighter-icons.zip: the manifest's "icons")
 
 The manifest is what the launcher reads (OpenSmash.Core/Releases.cs): the release's version and commit, every file
 with its SHA-256, the official lobby and the lowest online level it lets in (runtime/net.h NET_CLIENT_LEVEL).
@@ -40,6 +42,12 @@ SEMVER = re.compile(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z]+(
 LAUNCHERS = {"OpenSmash.exe": "windows-x64", "OpenSmash-linux-x64.tar.gz": "linux-x64",
              "OpenSmash-macos-arm64.tar.gz": "macos-arm64", "OpenSmash-macos-x64.tar.gz": "macos-x64"}
 RUNTIME = re.compile(r"^opensmash-runtime-(windows|linux|macos)-([a-z0-9-]+)\.zip$")
+# RecompLauncher's package (tools/make_recomplauncher_zip.py): the project and OpenSmash.exe for RecompLauncher's installs.
+# Audited and in SHA256SUMS like the rest, not in the manifest (the launchers never read it); only the release's own version.
+RECOMPLAUNCHER = re.compile(r"^OpenSmash-v(.+)-Windows-x64\.zip$")
+# (v0.5.5) The fighter icons (tools/release/fighter_icons.py): in the manifest as "icons" (OpenSmash.Core/Releases.cs), the
+# launchers without it shipped beside them download it from there; older launchers ignore the key.
+ICONS = "opensmash-fighter-icons.zip"
 
 
 def _audit_rules():
@@ -109,7 +117,19 @@ def sha256(path):
     return h.hexdigest()
 
 
-def manifest(dist, ver, commit, channel="stable", lobby=None, min_level=0):
+GAME_BUILDS = ("none", "runtime", "recompile")
+
+
+def game_build_arg(text):
+    """--game-build KIND[:MINUTES] (0.6.0, optional): what the game's update from the release before does, said at once by the
+    launcher's start screen; MINUTES = a recompile's time on a 6-core PC (tools/release/game_build.txt in the workflow)"""
+    kind, _, minutes = (text or "").strip().partition(":")
+    if kind not in GAME_BUILDS or (minutes and not re.fullmatch(r"[1-9]\d{0,2}", minutes)):
+        raise SystemExit("--game-build: none, runtime or recompile[:MINUTES]")
+    return kind, int(minutes) if minutes else 0
+
+
+def manifest(dist, ver, commit, channel="stable", lobby=None, min_level=0, game_build=None):
     if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
         raise SystemExit("--commit: the release's full commit (40 hex)")
     ver = version(ver)
@@ -124,6 +144,11 @@ def manifest(dist, ver, commit, channel="stable", lobby=None, min_level=0):
         m["lobby"] = lobby
     if min_level:
         m["min_client_level"] = int(min_level)
+    if game_build:
+        kind, minutes = game_build_arg(game_build)
+        m["game_build"] = kind
+        if minutes and kind == "recompile":
+            m["game_build_minutes"] = minutes
     sums = []
     for name in sorted(os.listdir(dist)):
         path = os.path.join(dist, name)
@@ -136,8 +161,13 @@ def manifest(dist, ver, commit, channel="stable", lobby=None, min_level=0):
         elif RUNTIME.match(name):
             os_, isa = RUNTIME.match(name).groups()
             m["runtime"][f"{os_}-{isa}"] = {"file": name, "sha256": digest}
+        elif name == ICONS:
+            m["icons"] = {"file": name, "sha256": digest}
+        elif RECOMPLAUNCHER.match(name):
+            if RECOMPLAUNCHER.match(name).group(1) != ver:
+                raise SystemExit(f"{name}: RecompLauncher's zip of another version (this release is {ver})")
         else:
-            raise SystemExit(f"{name}: not a file a release holds (the launchers, the runtime's zips)")
+            raise SystemExit(f"{name}: not a file a release holds (the launchers, the runtime's zips, RecompLauncher's zip, the fighter icons)")
     if "windows-x64" not in m["launcher"]:
         raise SystemExit(f"{dist}: no launcher (OpenSmash.exe)")
     problems = audit([os.path.join(dist, n) for n in sorted(os.listdir(dist)) if os.path.isfile(os.path.join(dist, n))])
@@ -195,6 +225,7 @@ def main(argv=None):
     m.add_argument("--channel", choices=("stable", "testing"), default="stable")
     m.add_argument("--lobby")
     m.add_argument("--min-client-level", type=int, default=0)
+    m.add_argument("--game-build", help="none, runtime or recompile[:MINUTES] (optional)")
     o = a.parse_args(argv)
     if o.cmd == "version":
         print(version(o.tag))
@@ -209,7 +240,7 @@ def main(argv=None):
             return 1
         print(f"audit: {len(o.files)} file(s), no game data")
     elif o.cmd == "manifest":
-        r = manifest(o.dist, o.version, o.commit, o.channel, o.lobby, o.min_client_level)
+        r = manifest(o.dist, o.version, o.commit, o.channel, o.lobby, o.min_client_level, o.game_build)
         print(json.dumps(r, indent=2))
     return 0
 

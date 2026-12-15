@@ -7,6 +7,7 @@
  * stays sharp; everything is quads from one dynamic vertex buffer. */
 #define COBJMACROS
 #define _CRT_SECURE_NO_WARNINGS
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,7 +17,9 @@
 
 #include "gpu_overlay.h"
 #include "gpu_menu.h"
+#include "display.h"
 #include "net.h"
+#include "net_ping.h"
 
 #include "ui_font.h"
 
@@ -33,10 +36,11 @@
 typedef struct Vertex { float x, y, u, v; unsigned color; } Vertex;
 
 static ID3D11VertexShader *vs;
-static ID3D11PixelShader *ps;
+static ID3D11PixelShader *ps, *ips;   /* (ips: ovl_image's picture) */
 static ID3D11InputLayout *layout;
 static ID3D11Buffer *vbuf, *cbuf;
-static ID3D11ShaderResourceView *atlas;
+static ID3D11ShaderResourceView *atlas, *img_srv;
+static unsigned img_made;   /* the version img_srv holds */
 static ID3D11SamplerState *sampler;
 static ID3D11BlendState *blend;
 static ID3D11RasterizerState *raster;
@@ -52,7 +56,8 @@ static const char HLSL[] =
     "struct O { float4 p : SV_Position; float2 uv : TEXCOORD; float4 c : COLOR; };\n"
     "O vs(I i) { O o; o.p = float4(i.p * inv_size * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = i.uv; o.c = i.c; return o; }\n"
     "Texture2D t : register(t0); SamplerState s : register(s0);\n"
-    "float4 ps(O i) : SV_Target { return float4(i.c.rgb, i.c.a * t.Sample(s, i.uv).r); }\n";
+    "float4 ps(O i) : SV_Target { return float4(i.c.rgb, i.c.a * t.Sample(s, i.uv).r); }\n"
+    "float4 ips(O i) : SV_Target { return t.Sample(s, i.uv) * i.c; }\n";
 
 static ID3DBlob *compile(const char *entry, const char *target) {
     ID3DBlob *code = NULL, *errors = NULL;
@@ -140,8 +145,12 @@ static int make_atlas(ID3D11Device *dev) {
 }
 
 static int init(ID3D11Device *dev) {
-    ID3DBlob *v = compile("vs", "vs_5_0"), *p = compile("ps", "ps_5_0");
+    ID3DBlob *v = compile("vs", "vs_5_0"), *p = compile("ps", "ps_5_0"), *ip = compile("ips", "ps_5_0");
     if (!v || !p) return 0;
+    if (ip) {
+        ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(ip), ID3D10Blob_GetBufferSize(ip), NULL, &ips);
+        ID3D10Blob_Release(ip);
+    }
     ID3D11Device_CreateVertexShader(dev, ID3D10Blob_GetBufferPointer(v), ID3D10Blob_GetBufferSize(v), NULL, &vs);
     ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(p), ID3D10Blob_GetBufferSize(p), NULL, &ps);
     D3D11_INPUT_ELEMENT_DESC el[3] = {
@@ -183,6 +192,38 @@ static void quad(float x, float y, float w, float h, int cell, unsigned color) {
 }
 static void rect(float x, float y, float w, float h, unsigned color) { quad(x, y, w, h, 127 - 32, color); }
 
+/* ovl_image's picture and its parts asked for this frame (reset with the quads): one picture a frame; its parts under the
+ * quads (v[0 .. under)) and over them (v[OVL_IMAGE_PARTS * 6 - over * 6 ..), kept apart until overlay_image */
+static struct { int n, under; const unsigned char *rgba; unsigned w, h, version; Vertex v[OVL_IMAGE_PARTS * 6], o[OVL_IMAGE_PARTS * 6]; } img;
+void ovl_image_tint(const unsigned char *rgba, unsigned w, unsigned h, unsigned version, float sx, float sy, float sw, float sh, float x,
+                    float y, float dw, float dh, unsigned color, int over) {
+    if (!rgba || !w || !h || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || img.n == OVL_IMAGE_PARTS || !(color >> 24)) return;
+    if (img.n && (rgba != img.rgba || version != img.version)) return;   /* (another picture: not this frame) */
+    img.rgba = rgba; img.w = w; img.h = h; img.version = version;
+    float u0 = sx / (float)w, v0 = sy / (float)h, u1 = (sx + sw) / (float)w, v1 = (sy + sh) / (float)h;
+    Vertex a = {x, y, u0, v0, color}, b = {x + dw, y, u1, v0, color}, c = {x, y + dh, u0, v1, color}, d = {x + dw, y + dh, u1, v1, color};
+    Vertex *o = over ? &img.o[(img.n - img.under) * 6] : &img.v[img.under++ * 6];
+    img.n++;
+    o[0] = a; o[1] = b; o[2] = c; o[3] = c; o[4] = b; o[5] = d;
+}
+void ovl_image(const unsigned char *rgba, unsigned w, unsigned h, unsigned version, float sx, float sy, float sw, float sh, float x, float y,
+               float dw, float dh) {
+    ovl_image_tint(rgba, w, h, version, sx, sy, sw, sh, x, y, dw, dh, 0xFFFFFFFFu, 0);
+}
+/* (the parts in drawing order: under, then over) */
+static unsigned image_parts(Vertex *v) {
+    memcpy(v, img.v, (size_t)img.under * 6 * sizeof *img.v);
+    memcpy(v + img.under * 6, img.o, (size_t)(img.n - img.under) * 6 * sizeof *img.o);
+    return (unsigned)img.n * 6;
+}
+unsigned overlay_image(OverlayVertex v[OVL_IMAGE_PARTS * 6], unsigned *under, const unsigned char **rgba, unsigned *w, unsigned *h,
+                       unsigned *version) {
+    if (!img.n) return 0;
+    *rgba = img.rgba; *w = img.w; *h = img.h; *version = img.version;
+    *under = (unsigned)img.under * 6;
+    return image_parts((Vertex *)v);
+}
+
 #define RGBA OVL_RGBA
 
 /* Text at (x, y), letters size high, one line per '\n'; returns the y below it. */
@@ -204,6 +245,31 @@ static float text_sized(float x, float y, float size, unsigned color, const char
 static float text(float x, float y, unsigned color, const char *s) { return text_sized(x, y, TEXT_H, color, s); }
 
 void ovl_rect(float x, float y, float w, float h, unsigned color) { rect(x, y, w, h, color); }
+void ovl_quad(const float p[8], unsigned color) {
+    if (nverts + 6 > MAX_QUADS * 6) return;
+    float u = (float)((127 - 32) % COLS * CELL_W + CELL_W / 2) / ATLAS_W, v = (float)((127 - 32) / COLS * CELL_H + CELL_H / 2) / ATLAS_H;
+    Vertex a = {p[0], p[1], u, v, color}, b = {p[2], p[3], u, v, color}, c = {p[4], p[5], u, v, color}, d = {p[6], p[7], u, v, color};
+    Vertex *o = &verts[nverts];
+    o[0] = a; o[1] = b; o[2] = d; o[3] = d; o[4] = b; o[5] = c;
+    nverts += 6;
+}
+/* ovl_quad plus a one-pixel feather outside every slanted edge (colour fading to alpha 0): smooth slants. p: TL, TR, BR, BL. */
+void ovl_quad_soft(const float p[8], unsigned color) {
+    ovl_quad(p, color);
+    float u = (float)((127 - 32) % COLS * CELL_W + CELL_W / 2) / ATLAS_W, v = (float)((127 - 32) / COLS * CELL_H + CELL_H / 2) / ATLAS_H;
+    unsigned clear = color & 0x00FFFFFFu;
+    for (int i = 0; i < 4; i++) {
+        float x0 = p[i * 2], y0 = p[i * 2 + 1], x1 = p[(i + 1) % 4 * 2], y1 = p[(i + 1) % 4 * 2 + 1];
+        float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+        if (len < 1e-3f || fabsf(dx) < 1e-3f || fabsf(dy) < 1e-3f) continue;
+        float nx = dy / len, ny = -dx / len; /* (outward for the clockwise order on screen) */
+        if (nverts + 6 > MAX_QUADS * 6) return;
+        Vertex a = {x0, y0, u, v, color}, b = {x1, y1, u, v, color}, c = {x1 + nx, y1 + ny, u, v, clear}, d = {x0 + nx, y0 + ny, u, v, clear};
+        Vertex *o = &verts[nverts];
+        o[0] = a; o[1] = b; o[2] = d; o[3] = d; o[4] = b; o[5] = c;
+        nverts += 6;
+    }
+}
 float ovl_text(float x, float y, float size, unsigned color, const char *s) { return text_sized(x, y, size, color, s); }
 
 static int lines_of(const char *s, int *widest) {
@@ -253,6 +319,7 @@ static NetPeerQ badge_peers[4];
 static int badge_n;
 static int badge_wanted(void) {
     static u64 next;
+    if (!display_net_ping()) return 0;   /* (SSBU_NET_PING=0, display.ini net_ping = 0: no ping on screen) */
     u64 t = GetTickCount64();
     if (t >= next) {   /* (twice a second) */
         int was = badge_n;
@@ -279,7 +346,104 @@ static void badge(float w) {
         text_sized(x + size + 2, y + row * i, size, OVL_RGBA(235, 235, 235, 255), line);
     }
 }
-static void draw(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x0, unsigned y0, unsigned w, unsigned h);
+/* The ping in an online rollback fight (net_ping.h has the rules; SSBU Arena's look): each other player's round trip and
+ * the input delay in use, by a 2-player fight's stock icons or in a list at the top left. The numbers and their text are
+ * taken twice a second (rb_net_ping_view); a frame only makes the quads from that text: nothing is formatted or
+ * allocated per frame. Off (SSBU_NET_PING=0, display.ini net_ping = 0): nothing is asked or drawn. */
+int rb_net_ping_view(NetPingView *v);   /* (hle_rb_core.c) */
+static struct {
+    int n, local, ms[NET_PING_PLAYERS], tlen[NET_PING_PLAYERS], dlen;
+    char t[NET_PING_PLAYERS][8], delay[16];
+} fp;
+static int fight_ping_wanted(void) {
+    static u64 next;
+    if (!display_net_ping()) return 0;
+    u64 t = GetTickCount64();
+    if (t >= next) {   /* (twice a second) */
+        static char said[16] = "-";
+        NetPingView v;
+        int was = fp.n;
+        next = t + 500;
+        fp.n = rb_net_ping_view(&v);
+        if (fp.n) {
+            fp.local = v.local;
+            for (int i = 0; i < fp.n; i++) { fp.ms[i] = v.ms[i]; net_ping_text(fp.t[i], sizeof fp.t[i], v.ms[i]); fp.tlen[i] = (int)strlen(fp.t[i]); }
+            net_ping_delay_text(fp.delay, sizeof fp.delay, v.delay, v.delay_how);
+            fp.dlen = (int)strlen(fp.delay);
+            if (!was || strcmp(said, fp.delay)) {   /* (a line as the fight's overlay starts, and when the delay changes) */
+                char pings[96] = "";
+                size_t k = 0;
+                for (int i = 0; i < fp.n && k + 16 < sizeof pings; i++)
+                    if (v.ms[i] != -2) k += (size_t)snprintf(pings + k, sizeof pings - k, "%sP%d %s", k ? ", " : "", i + 1, fp.t[i]);
+                fprintf(stderr, "[net] ping overlay: in the fight: %d players, this game P%d; pings %s; input delay %s\n", fp.n, fp.local + 1,
+                        pings[0] ? pings : "none", fp.delay[0] ? fp.delay : "not chosen yet");
+                snprintf(said, sizeof said, "%s", fp.delay);
+            }
+        }
+    }
+    return fp.n > 0;
+}
+#define PING_DARK OVL_RGBA(15, 15, 15, 255)
+#define PING_LIGHT OVL_RGBA(235, 235, 235, 255)
+static const unsigned ping_colour[3] = {OVL_RGBA(77, 219, 89, 255), OVL_RGBA(250, 204, 46, 255), OVL_RGBA(242, 66, 56, 255)};
+#define PING_UNLIT OVL_RGBA(107, 107, 115, 255)
+#define PING_CAP 0.32f   /* (the atlas's capitals start this far down a letter's height, 0.54 of it high: measured on its glyphs) */
+static void ping_glyphs(float x, float y, float size, unsigned color, const char *s) {   /* (text_sized without its shadow) */
+    for (float w = size / 2; *s; s++, x += w)
+        if (*s > 32 && *s < 127) quad(x, y, w, size, *s - 32, color);
+}
+/* bold, with a dark outline: two passes half a dot apart over dark copies around (SSBU Arena's ldn_ping_text) */
+static void ping_text(float x, float y, float size, float o, unsigned color, const char *s) {
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 2; dx++)
+            if (dx || dy) ping_glyphs(x + dx * o, y + dy * o, size, PING_DARK, s);
+    ping_glyphs(x, y, size, color, s);
+    ping_glyphs(x + o, y, size, color, s);
+}
+/* one item at (x, y), the top of its icon (7 dots high, as the capitals): four bars, the number, the delay */
+static void ping_item(float x, float y, float h, int ms, const char *t, int tlen, const char *df) {
+    float dot = net_ping_dot(h), gap = dot / 2 > 1 ? dot / 2 : 1, o = gap, h7 = 7 * dot, size = net_ping_size(h);
+    int level = net_ping_level(ms), lit = net_ping_bars(ms);
+    for (int i = 0; i < 4; i++) {
+        float bx = x + i * (dot + gap), bh = h7 * (i + 1) / 4;
+        rect(bx - o, y + h7 - bh - o, dot + 2 * o, bh + 2 * o, PING_DARK);
+    }
+    for (int i = 0; i < 4; i++) {
+        float bx = x + i * (dot + gap), bh = h7 * (i + 1) / 4;
+        rect(bx, y + h7 - bh, dot, bh, i < lit ? ping_colour[level] : PING_UNLIT);
+    }
+    float tx = x + 4 * dot + 3 * gap + 2 * dot, ty = y - PING_CAP * size;
+    ping_text(tx, ty, size, o, ping_colour[level], t);
+    if (df[0]) ping_text(tx + tlen * size / 2 + 3 * dot, ty, size, o, PING_LIGHT, df);
+}
+static void fight_ping(float w, float h) {
+    float dot = net_ping_dot(h), size = net_ping_size(h);
+    if (fp.n == 2) {   /* left of the other player's stock icons */
+        int i = 1 - fp.local;
+        float right, bottom;
+        net_ping_anchor(w, h, i, &right, &bottom);
+        ping_item(right - net_ping_width(h, fp.tlen[i], fp.dlen), bottom - 7 * dot, h, fp.ms[i], fp.t[i], fp.tlen[i], fp.delay);
+        return;
+    }
+    /* 3 or more players: one row at the top's middle ("P2 <bars> 48   P3 <bars> 60   2f auto"; the frame-rate overlay
+     * has the top left, the timer the top right) */
+    float o = dot / 2 > 1 ? dot / 2 : 1, cw = size / 2, label = 3 * cw, sep = 4 * cw, total = 0;
+    for (int i = 0; i < fp.n; i++) if (fp.ms[i] != -2) total += (total > 0 ? sep : 0) + label + net_ping_width(h, fp.tlen[i], 0);
+    if (fp.dlen) total += sep + fp.dlen * cw;
+    float x = (w - total) / 2, y = h / 60 + PING_CAP * size;
+    int first = 1;
+    for (int i = 0; i < fp.n; i++) {
+        if (fp.ms[i] == -2) continue;
+        char p[4] = {'P', (char)('1' + i), 0, 0};
+        if (!first) x += sep;
+        first = 0;
+        ping_text(x, y - PING_CAP * size, size, o, PING_LIGHT, p);
+        ping_item(x + label, y, h, fp.ms[i], fp.t[i], fp.tlen[i], "");
+        x += label + net_ping_width(h, fp.tlen[i], 0);
+    }
+    if (fp.dlen) ping_text(x + sep, y - PING_CAP * size, size, o, PING_LIGHT, fp.delay);
+}
+static void draw(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x0, unsigned y0, unsigned w, unsigned h);
 static double history[HISTORY];   /* milliseconds per frame, newest at [head - 1] */
 static unsigned head, filled;
 
@@ -295,16 +459,19 @@ void overlay_present(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTa
         if (filled < HISTORY) filled++;
     }
     last = now;
-    int menu = menu_visible(), ping = !menu && badge_wanted(), msg = message[0] != 0;
-    if (!show && !menu && !ping && !msg) return;
+    int menu = menu_visible(), ping = !menu && badge_wanted(), fping = !menu && fight_ping_wanted(), msg = message[0] != 0;
+    int tab = !menu && menu_tab_visible();   /* (the NEWS tab on the main menu: the badges stay) */
+    if (!show && !menu && !tab && !ping && !fping && !msg) return;
     if (!state) state = init(dev) ? 1 : -1;
     if (state < 0) return;
     nverts = 0;
+    img.n = img.under = 0;
     if (show && !menu_blocks_input()) hud(detail);   /* (an open menu instead of the overlay) */
     if (ping) badge((float)w);
-    if (menu) menu_draw((float)w, (float)h);
+    if (fping) fight_ping((float)w, (float)h);
+    if (menu || tab) menu_draw((float)w, (float)h);
     if (msg) message_draw((float)w, (float)h);
-    draw(ctx, rtv, x0, y0, w, h);
+    draw(dev, ctx, rtv, x0, y0, w, h);
 }
 
 /* For another renderer (the Vulkan one, runtime/gpu_vk.c): the same frame-time bookkeeping and the same
@@ -321,13 +488,16 @@ unsigned overlay_quads(unsigned w, unsigned h, int show, const char *detail, con
         if (filled < HISTORY) filled++;
     }
     last = now;
-    int menu = menu_visible(), ping = !menu && badge_wanted(), msg = message[0] != 0;
+    int menu = menu_visible(), ping = !menu && badge_wanted(), fping = !menu && fight_ping_wanted(), msg = message[0] != 0;
+    int tab = !menu && menu_tab_visible();   /* (the NEWS tab on the main menu: the badges stay) */
     *verts = (const OverlayVertex *)verts_out();
-    if (!show && !menu && !ping && !msg) return 0;
+    img.n = img.under = 0;   /* (before the early return: the card is drawn without quads, so a closed one must not linger) */
+    if (!show && !menu && !tab && !ping && !fping && !msg) return 0;
     nverts = 0;
     if (show && !menu_blocks_input()) hud(detail);
     if (ping) badge((float)w);
-    if (menu) menu_draw((float)w, (float)h);
+    if (fping) fight_ping((float)w, (float)h);
+    if (menu || tab) menu_draw((float)w, (float)h);
     if (msg) message_draw((float)w, (float)h);
     return nverts;
 }
@@ -378,9 +548,27 @@ static void hud(const char *detail) {
     if (detail) text(x, y, RGBA(210, 225, 255, 255), detail);
 }
 
-/* Every queued quad, over the picture at (x0, y0), w x h. */
-static void draw(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x0, unsigned y0, unsigned w, unsigned h) {
+/* ovl_image's texture: made again when the picture's version changes; 0 when there is none. */
+static int image_ready(ID3D11Device *dev) {
+    if (!img.n || !ips) return 0;
+    if (img_srv && img_made == img.version) return 1;
+    if (img_srv) { ID3D11ShaderResourceView_Release(img_srv); img_srv = NULL; }
+    D3D11_TEXTURE2D_DESC td = {img.w, img.h, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_SUBRESOURCE_DATA sd = {img.rgba, img.w * 4, 0};
+    ID3D11Texture2D *tex;
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &td, &sd, &tex))) return 0;
+    HRESULT hr = ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &img_srv);
+    ID3D11Texture2D_Release(tex);
+    if (FAILED(hr)) { img_srv = NULL; return 0; }
+    img_made = img.version;
+    return 1;
+}
+
+/* ovl_image's parts under the quads, every queued quad, its parts over them: over the game's picture at (x0, y0), w x h. */
+static void draw(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned x0, unsigned y0, unsigned w, unsigned h) {
     D3D11_MAPPED_SUBRESOURCE m;
+    unsigned quads = nverts, pic = image_ready(dev) && nverts + img.n * 6 <= MAX_QUADS * 6 ? (unsigned)img.n * 6 : 0, under = pic ? (unsigned)img.under * 6 : 0;
+    if (pic) nverts += image_parts(&verts[nverts]);
     if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
     memcpy(m.pData, verts, nverts * sizeof *verts);
     ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)vbuf, 0);
@@ -401,10 +589,20 @@ static void draw(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *rtv, unsigned
     ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vbuf, &stride, &offset);
     ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(ctx, 0, 1, &cbuf);
+    ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &sampler);
+    if (under) {
+        ID3D11DeviceContext_PSSetShader(ctx, ips, NULL, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &img_srv);
+        ID3D11DeviceContext_Draw(ctx, under, quads);
+    }
     ID3D11DeviceContext_PSSetShader(ctx, ps, NULL, 0);
     ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &atlas);
-    ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &sampler);
-    ID3D11DeviceContext_Draw(ctx, nverts, 0);
+    ID3D11DeviceContext_Draw(ctx, quads, 0);
+    if (pic > under) {
+        ID3D11DeviceContext_PSSetShader(ctx, ips, NULL, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &img_srv);
+        ID3D11DeviceContext_Draw(ctx, pic - under, quads + under);
+    }
     ID3D11Buffer *none_buf = NULL;
     ID3D11ShaderResourceView *none_srv = NULL;
     ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &none_buf, &stride, &offset);

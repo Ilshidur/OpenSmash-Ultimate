@@ -429,42 +429,66 @@ def jobs_for(priority, jobs):
     return default_jobs()
 
 
+WARM_GAME_STARTED = 3   # (ssbu --warm-shaders' exit code when a game started: runtime/gpu_d3d11.c WARM_GAME_LOCK)
+
+
 def warm_shaders(cache, rewarm):
     """Linux: draw every shader of the cache once through DXVK (ssbu --warm-shaders). DXVK and the
     Vulkan driver then have each program's pipeline and GPU code before the game first uses it.
-    Its lines ([warm] ...) go to this console as they come; True when it warmed."""
+    Its lines ([warm] ...) go to this console as they come; True when it warmed. While a game runs
+    (game_running) the pass waits, and a game that starts stops it (exit code WARM_GAME_STARTED):
+    once the game has closed it carries on from what warm.done says was drawn."""
     exe = os.path.join(ROOT, "build-linux", "ssbu")
     what = "DXVK/Vulkan"
     if not os.path.isfile(exe):
         print(f"warm: skipped: {os.path.relpath(exe, ROOT)} is not there (build the game first); the cache is compiled, "
               "and the game will make the driver's code as it first uses each shader", flush=True)
         return False
-    cmd = [exe, "--warm-shaders", cache] + (["rewarm"] if rewarm else [])
-    print(f"warm: drawing the cache once through {what} so the first use does not compile it"
-          + (" (rewarm: every shader again)" if rewarm else ""), flush=True)
-    try:
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, bufsize=1, **low_priority())
-    except OSError as e:
-        print(f"warm: not warmed: cannot start {os.path.relpath(exe, ROOT)}: {e}", flush=True)
-        return False
-    try:
-        for line in proc.stdout:
-            line = line.rstrip()
-            # (DXVK's device setup logs at info level: keep the console to the warm progress,
-            # its warnings and errors, not a page for each of its threads' devices)
-            if line.startswith(("[warm]", "warm:", "[gfx]", "warn:", "err:")):
-                print(line, flush=True)
-        code = proc.wait()
-    except KeyboardInterrupt:
-        proc.terminate()
+    while True:
+        if game_running(cache):
+            print("warm: paused: the game is running; the warm pass goes on when it closes", flush=True)
+            while game_running(cache):
+                time.sleep(PAUSE_POLL * 2)
+            print("warm: the game has closed: the warm pass goes on", flush=True)
+        cmd = [exe, "--warm-shaders", cache] + (["rewarm"] if rewarm else [])
+        print(f"warm: drawing the cache once through {what} so the first use does not compile it"
+              + (" (rewarm: every shader again)" if rewarm else ""), flush=True)
         try:
-            proc.wait(10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        print("warm: stopped; the compiled shaders are kept", flush=True)
-        return False
+            proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, bufsize=1, **low_priority())
+        except OSError as e:
+            print(f"warm: not warmed: cannot start {os.path.relpath(exe, ROOT)}: {e}", flush=True)
+            return False
+        tail = []
+        try:
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    tail.append(line)
+                    if len(tail) > 20:
+                        tail.pop(0)
+                # (DXVK's device setup logs at info level: keep the console to the warm progress,
+                # its warnings and errors, not a page for each of its threads' devices)
+                if line.startswith(("[warm]", "warm:", "[gfx]", "warn:", "err:")):
+                    print(line, flush=True)
+            code = proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            print("warm: stopped; the compiled shaders are kept", flush=True)
+            return False
+        if code == WARM_GAME_STARTED:
+            rewarm = False   # (what it drew is in warm.done: the next pass carries on from there)
+            continue
+        break
     if code:
+        if tail:
+            print("warm: last output before failure:", flush=True)
+            for l in tail[-10:]:
+                print("  " + l, flush=True)
         print(f"warm: not warmed (the warm pass stopped with code {code}); the compiled shaders are kept, "
               "and the game will make the driver's code as it first uses each shader", flush=True)
         return False
@@ -588,7 +612,13 @@ def prepare(a, tree, cache, t0):
     elif not ok:
         print("warm: skipped: the compile did not finish", flush=True)
     elif not LINUX:
-        print("warm: on Windows the game draws the cache for AMD's driver when it closes", flush=True)
+        why = d3d11_first_warm(tree)
+        if why and start_driver_warm(cache):
+            state = "being filled in the background"
+            print(f"warm: {why}: the cache is drawn for AMD's driver now, before the first game (SSBU_D3D11_FIRST_WARM=0: "
+                  "only when a game closes)", flush=True)
+        else:
+            print("warm: on Windows the game draws the cache for AMD's driver when it closes", flush=True)
     elif a.no_warm:
         print("warm: skipped (--no-warm): the game makes the driver's pipeline and GPU code at first use", flush=True)
     else:
@@ -720,6 +750,82 @@ def run_spirv_pass(exe, pack, cache, keys, jobs):
 PIPELINE_DONE = "vulkan_pipelines.done"   # (in the cache folder: the exe path whose driver cache pipeline_warm filled)
 
 
+def warm_strict():
+    """SSBU_WARM_STRICT (on unless 0; #665): the windowless warm start is only made for a game that may draw with Vulkan,
+    and that start (runtime/gpu_backend.c, hle_pad.c) ends as soon as it draws with Direct3D 11 and opens no controller.
+    0: as v0.5.4 (started whatever the renderer; with Direct3D 11 it ran on as a headless game for up to an hour and held
+    a GameCube adapter, the shader bar stuck at 100%)."""
+    return os.environ.get("SSBU_WARM_STRICT") != "0"
+
+
+D3D11_NAMES = ("direct3d11", "direct3d", "dx11")   # (runtime/renderer.h renderer_parse: Direct3D 11 whatever the card)
+
+
+def renderer_is_d3d11(root=None):
+    """True when the game is set to draw with Direct3D 11 whatever the card, as runtime/gpu_display.c reads it:
+    SSBU_RENDERER over config/display.ini's renderer (the port's own display.ini before config/ existed, SSBU_DISPLAY
+    for a file of its own). "d3d11" is the old spelling of auto, unless renderer_menu (the settings menu's last choice)
+    says otherwise. Auto, vulkan, an unknown value or no file: False (the game may draw with Vulkan)."""
+    if LINUX:
+        return False   # (DXVK's Direct3D 11 there: no warm start at all)
+    env = os.environ.get("SSBU_RENDERER", "").strip().lower()
+    if env:
+        return env in D3D11_NAMES
+    root = root or ROOT
+    path = os.environ.get("SSBU_DISPLAY") or os.path.join(root, "config", "display.ini")
+    if not os.environ.get("SSBU_DISPLAY") and not os.path.exists(path):
+        path = os.path.join(root, "display.ini")
+    values = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.split(";", 1)[0].split("#", 1)[0]
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    values[key.strip().lower()] = value.strip().lower()
+    except OSError:
+        return False
+    renderer = values.get("renderer", "")
+    if renderer == "d3d11" and values.get("renderer_menu"):
+        renderer = values["renderer_menu"]
+    return renderer in D3D11_NAMES
+
+
+PLAY_LOG_HEAD = 256 * 1024   # (the game's start, where it says which renderer draws: runtime/gpu_renderer.c, gpu_d3d11.c)
+
+
+def drew_with_d3d11(root=None):
+    """True when the last game (build\\play.log, else play.prev.log) drew with Direct3D 11: "[gfx] Direct3D 11 ready" in
+    its start - an auto or vulkan setting that fell back (no Vulkan driver, Vulkan refused), as well as direct3d11."""
+    build = os.path.join(root or ROOT, "build")
+    for name in ("play.log", "play.prev.log"):
+        try:
+            with open(os.path.join(build, name), "rb") as f:
+                head = f.read(PLAY_LOG_HEAD)
+        except OSError:
+            continue
+        return b"[gfx] Direct3D 11 ready" in head
+    return False
+
+
+def d3d11_first_warm(root=None):
+    """SSBU_D3D11_FIRST_WARM (on unless 0; Windows): the driver warm pass (start_driver_warm: ssbu --warm-shaders, AMD
+    cards only, idle priority, it pauses while a game runs, and warm.done leaves out what it drew for this exe and driver
+    before) is started at the end of Prepare Shaders when the game draws with Direct3D 11 - set so (renderer_is_d3d11),
+    or the last game fell back to it (drew_with_d3d11). Before, it ran only as a game closed, so the FIRST Direct3D 11
+    game of an install (or after a driver update) found AMD's shader cache cold: measured on an RX 6800 XT, about 115
+    frames over 50 ms in its first 2.5 minutes (Present waiting for the driver's compiles, up to 1.4 s) against 10-13
+    with the cache warm. AMD keeps that cache by the exe's path, so it is build\\ssbu.exe, the game's own. Not for a
+    game that draws with Vulkan (its pass is pipeline_warm; nothing more runs beside it). The reason in words, or ''."""
+    if LINUX or os.environ.get("SSBU_D3D11_FIRST_WARM", "").strip() == "0":
+        return ""
+    if renderer_is_d3d11(root):
+        return "the game is set to draw with Direct3D 11"
+    if drew_with_d3d11(root):
+        return "the last game drew with Direct3D 11"
+    return ""
+
+
 def pipeline_warm(cache, game=None, limit=3600.0):
     """The graphics driver's own pipelines, made before the first play (Windows, Vulkan): the game started once with
     no window (SSBU_HEADLESS=1) and SSBU_VK_WARM_ONLY=1, where it makes every pipeline of its list from the SPIR-V
@@ -728,13 +834,18 @@ def pipeline_warm(cache, game=None, limit=3600.0):
     waited: 18 s before the first frame and up to 120 s before each of the first matches (measured 2026-11-17).
     At idle priority; it ends by itself when a game starts (and is started again here once that game has closed),
     and after `limit` seconds whatever happens (a PC whose game does not draw with Vulkan ends at once). Done once
-    for an exe path (PIPELINE_DONE). SSBU_SHADER_WARM=0: not at all. True when it finished."""
+    for an exe path (PIPELINE_DONE). SSBU_SHADER_WARM=0: not at all; a game set to Direct3D 11: not either (#665,
+    warm_strict). True when it finished."""
     if LINUX or os.environ.get("SSBU_SHADER_WARM") == "0":
         return False
     if os.environ.get("SSBU_AOT_BY_GAME"):
         # (the game that waits for this tool holds the "game running" mutex: the windowless start would end at once
         # with code 3 and be started again for the whole `limit`, the game waiting. Its own warm start makes them.)
         print("the graphics driver's pipelines: left to the game's own start (this run was started by the game)", flush=True)
+        return False
+    if warm_strict() and renderer_is_d3d11():
+        print("the graphics driver's pipelines: left out, the game is set to draw with Direct3D 11 (display.ini's renderer)",
+              flush=True)
         return False
     game = os.path.abspath(game or os.path.join(ROOT, "build", "ssbu.exe"))
     marker = os.path.join(cache, PIPELINE_DONE)
@@ -1285,17 +1396,40 @@ class Worker:
 
 
 GAME_RUNNING = "Local\\ssbu-game-running"   # (runtime/gpu_d3d11.c WARM_GAME: the game holds it while it runs)
+GAME_LOCK = "game.lock"   # (Linux: runtime/gpu_d3d11.c WARM_GAME_LOCK, in the shader cache, held shared by each game)
 PAUSE_POLL = 1.0   # seconds between looks at whether the game still runs
 
 
-def game_running():
-    """Whether the game runs (Windows: its mutex is there). The compile pauses meanwhile: its workers on
-    every core left the game nothing as it started. Not when the game itself started it (--by-game): then
-    the game waits for the compile, with its progress on the loading screen."""
+def game_holds_lock(cache):
+    """Linux: whether a game holds <cache>/game.lock now (shared, flock): then it cannot be taken exclusively."""
+    import fcntl
+    try:
+        fd = os.open(os.path.join(cache, GAME_LOCK), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)   # (and with it the exclusive lock, when it was taken)
+    return False
+
+
+def game_running(cache=None):
+    """Whether the game runs (Windows: its mutex is there; Linux: it holds game.lock in the shader cache). The
+    compile pauses meanwhile: its workers on every core left the game nothing as it started. On Linux they went on
+    beside the game until this lock (#589 made the launcher's background run every player's case: a Steam Deck's
+    menus and first matches shared its 4 cores with it). Not when the game itself started it (--by-game): then the
+    game waits for the compile, with its progress on the loading screen."""
     if os.environ.get("SSBU_AOT_BY_GAME"):
         return False
     if sys.platform != "win32":
-        return False
+        if not LINUX:
+            return False
+        return game_holds_lock(cache or (PREP.cache if PREP else os.path.join(ROOT, "dump", "shadercache")))
     if PREP and game_waits(PREP.cache):   # (a game waits for this very run, with its progress on the loading screen)
         return False
     import ctypes

@@ -41,6 +41,31 @@ namespace OpenSmash.Core
         /// <summary>a developer's git checkout: nothing is changed there unless OPENSMASH_UPDATE=force</summary>
         public static bool DevCopy(string root) => root != null && Directory.Exists(Path.Combine(root, ".git")) && Mode != "force";
 
+        /// <summary>(OPENSMASH_RESUME_AFTER_SWAP, on unless 0) a launcher started by the one it replaced in the middle of an
+        /// Update (--updated) goes on with the game's part once its check finds the release, whether or not the boot
+        /// prompt is on: the player asked for the update already. It went on only with the prompt on, so "Don't show
+        /// this again" ticked on that very prompt - saved before the swap - left the sources at the old release, and
+        /// Play said the game was not updated (stale_game 75F96337, 7 PCs on 0.5.5's first day). 0: the prompt's
+        /// setting decides, as before.</summary>
+        public static bool ResumeUpdate(bool afterSwap, bool releaseMode, bool promptEnabled, string variable = null)
+        {
+            if (promptEnabled) return true;
+            variable ??= Environment.GetEnvironmentVariable("OPENSMASH_RESUME_AFTER_SWAP");
+            return afterSwap && releaseMode && (variable ?? "").Trim() != "0";
+        }
+
+        /// <summary>(OPENSMASH_BUILD_STOPS_SHADERS, on unless 0) the launcher's game build (an update's, a maintenance build)
+        /// first stops its own Prepare Shaders: tools/shader_aot.py runs build\ssbu.exe with no window (the driver's warm
+        /// start) and holds build\ssbu.exe and build\ssbu_game.dll, so the build could not link them - "The game is running
+        /// from build\ssbu.exe" 30-60 s after the launcher replaced itself (it starts Prepare Shaders at every start), or a
+        /// PermissionError on ssbu_game.dll. Prepare Shaders carries on where it stopped after the build. 0: not stopped, as
+        /// before.</summary>
+        public static bool BuildStopsShaders(string variable = null)
+        {
+            variable ??= Environment.GetEnvironmentVariable("OPENSMASH_BUILD_STOPS_SHADERS");
+            return (variable ?? "").Trim() != "0";
+        }
+
         /// <summary>the channel this install follows: config/update_channel.txt "testing", else "stable"</summary>
         public static string Channel(string root)
         {
@@ -79,8 +104,15 @@ namespace OpenSmash.Core
         public static bool LauncherOutdated(Release r) =>
             r != null && r.Launcher.ContainsKey(Releases.Platform) && r.Version > Current && !Off;
 
-        public static bool GameOutdated(Release r, string root) =>
-            r != null && root != null && !Off && !DevCopy(root) && (InstalledCommit(root) != r.Commit || File.Exists(PendingMarker(root)));
+        public static bool GameOutdated(Release r, string root, SemVer current = null) =>
+            r != null && root != null && !Off && !DevCopy(root) && !NewerThanRelease(r, root, current)
+            && (InstalledCommit(root) != r.Commit || File.Exists(PendingMarker(root)));
+
+        /// <summary>(0.6.0) never back to an older version: this copy's launcher (current: Current) is newer than the stable
+        /// channel's latest release - a build not released yet, or a release taken back. No update then, automatic or not:
+        /// the copy plays as it is and Settings > Update says it is newer. The testing channel goes by the commit, as before.</summary>
+        public static bool NewerThanRelease(Release r, string root, SemVer current = null) =>
+            r != null && r.Version != null && Channel(root) != "testing" && (current ?? Current) > r.Version;
 
         /// <summary>what the update check found and did: build\launcher_update.log (appended; trimmed past 256 KB)</summary>
         public static void Log(string root, string s)

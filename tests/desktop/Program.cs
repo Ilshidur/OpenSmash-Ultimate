@@ -56,6 +56,8 @@ static void Check(bool condition, string message)
 }
 
 string root = Path.Combine(Path.GetTempPath(), "OpenSmash desktop test ' & space " + Guid.NewGuid().ToString("N"));
+// (v0.5.5) a setup error report made by a check is written beside the test's folders, never sent (SetupReportChecks.cs)
+Environment.SetEnvironmentVariable(SetupReport.TestVariable,Path.Combine(root,"setup_report_test.json"));
 Directory.CreateDirectory(Path.Combine(root, "runtime"));
 Directory.CreateDirectory(Path.Combine(root, "tools"));
 File.WriteAllText(Path.Combine(root, "tools", "os_mods.py"), "");
@@ -77,6 +79,16 @@ try
         File.Delete(p.GameExecutable);
     }
     ChangeChecks.Tracker(root);
+    // (v0.5.7) a copy on main after the release (an older installer took main) is offered the release, as on Windows;
+    // main's channel and a git checkout keep "newer than main" up to date (stale_game 00183F10, 02-03/12)
+    Check(MainWindow.UpdateDecision("v0.5.6","behind",0,false)==("available","OpenSmash v0.5.6 is available: this copy is not the release's sources.",1),"update: a copy ahead of the release is offered the release");
+    Check(MainWindow.UpdateDecision("v0.5.6","diverged",3,false).State=="available","update: a copy on another line than the release is offered the release");
+    Check(MainWindow.UpdateDecision("v0.5.6","ahead",4,false)==("available","A newer version is on GitHub: 4 new commit(s).",4),"update: a newer release, as before");
+    Check(MainWindow.UpdateDecision("v0.5.6","identical",0,false).State=="uptodate","update: the release's own tree");
+    Check(MainWindow.UpdateDecision("v0.5.6","behind",0,false,newer:true).State=="uptodate","update: a launcher newer than the release is never taken back to it");
+    Check(MainWindow.UpdateDecision("main","behind",0,false).State=="uptodate","update: the main channel ahead of main: up to date, as before");
+    Check(MainWindow.UpdateDecision("v0.5.6","behind",0,true).State=="uptodate","update: a git checkout ahead of the release is left alone");
+    Check(MainWindow.UpdateDecision("main","diverged",2,false).State=="error","update: main's channel on another branch: error, as before");
     var project = new Project(root, Project.CurrentPlatform);
     Check(Project.AtLauncherLocation(root)==root,"launcher uses the project beside its executable");
     string empty=Path.Combine(root,"empty-launcher-folder");Directory.CreateDirectory(empty);
@@ -223,8 +235,20 @@ try
         var minimize=hits.Single(hit=>hit.Id=="min").R;
         Check(hits.Where(hit=>hit.Id.StartsWith("nav:")).All(hit=>hit.R.Right<minimize.Left),
             mode+": header navigation leaves the minimize button clear");
-        surface.Activate("nav:mode-next");
     }
+    // PLAY opens the Play page and starts nothing; the cards start the game.
+    string? asked=null;surface.ActionRequested+=Asked;void Asked(string id){if(id is "play" or "hostjoin" or "community:arena")asked=id;}
+    surface.Activate("nav:play");
+    Check(surface.CurrentView=="play"&&asked==null,"PLAY opens the Play page without starting the game");
+    surface.FrozenTime=14;Capture("launcher-play");
+    surface.Activate("play:vanilla");Check(asked=="play"&&surface.LaunchMode=="vanilla"&&File.ReadAllText(project.PathIn("build","launch_mode.txt")).Trim()=="vanilla","Play vanilla starts without mods and is remembered");
+    asked=null;surface.Activate("play:mods");Check(asked=="play"&&surface.LaunchMode=="mods","Play modded starts with mods");
+    asked=null;surface.Activate("play:hostjoin");Check(asked=="hostjoin","Host / Join card");
+    asked=null;surface.ArenaSupported=false;surface.Activate("play:arena");Check(asked==null,"SSBU Arena is not opened on a system without it");
+    surface.Navigate("play");surface.FrozenTime=19;Capture("launcher-play-no-arena");
+    surface.ArenaSupported=true;surface.Activate("play:arena");Check(asked=="community:arena","SSBU Arena card hands over");
+    surface.ArenaSupported=OperatingSystem.IsWindows();surface.ActionRequested-=Asked;
+    surface.FrozenTime=10;surface.Activate("nav:back");Check(surface.CurrentView=="home","BACK leaves the Play page");
     surface.GameRunning=true;surface.StartingGame=true;Capture("launcher-starting");
     Check(surface.StartingGame,"Play exposes the Starting game state while readiness is pending");
     surface.GameRunning=false;surface.StartingGame=false;
@@ -280,8 +304,8 @@ try
     // Avalonia reads DrawImage's source rect in pixels; a DPI-scaled frame was cropped and magnified on a 175% monitor.
     var frameDpi=((Avalonia.Media.Imaging.WriteableBitmap)typeof(OpenSmash.Visuals.ClassicSurface).GetField("_frame",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(surface)!).Dpi;
     Check(frameDpi==new Vector(96,96),"the launcher frame is drawn 1:1 at every monitor scaling");
-    window.MouseDown(new Avalonia.Point(1080,36),Avalonia.Input.MouseButton.Left);
-    window.MouseUp(new Avalonia.Point(1080,36),Avalonia.Input.MouseButton.Left);
+    window.MouseDown(new Avalonia.Point(1142,36),Avalonia.Input.MouseButton.Left);
+    window.MouseUp(new Avalonia.Point(1142,36),Avalonia.Input.MouseButton.Left);
     Check(surface.CurrentView=="settings","original header hit targets navigate through real pointer events");
     {
         var settingRows=(Array)typeof(OpenSmash.Visuals.ClassicSurface).GetField("_settings",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(surface)!;
@@ -328,6 +352,7 @@ try
     AccountChecks.Run(root,fixture);
     AccountChecks.Region(root);
     RoomsChecks.Run(root);
+    SetupReportChecks.Run(root);   // (v0.5.5)
     Console.WriteLine("All desktop launcher checks passed.");
 }
 finally

@@ -123,6 +123,7 @@ The game's own **Online** menu works with OpenSmash's game server, which runs in
 | An error code starting with **2306** | The game can't reach the game server. The lobby in `online_server.txt` has none (port 39420, or a lobby that runs without one), or something blocks TCP to it. |
 | Quickplay keeps waiting | Nobody with your lobby code is searching right now. Find players on the [OpenSmash-Ultimate Discord](https://discord.gg/pkgyYGf3YB). |
 | "The connection was interrupted due to excessive inactivity" or "... self-destructs" | The game's own Online rules: a player who stands still or falls off too often is sent back to the menu. |
+| "Unsporting behaviour or disconnected ... temporarily banned" | You shouldn't see it any more: OpenSmash turns the game's online penalty off, so nobody is banned from Online mode, whatever happened in a match (a disconnection, a match cut short, a player who left). If you still see it, send your `play.log`: its `[net] penalty:` lines say what happened. |
 
 ### Battle Arenas
 
@@ -146,7 +147,8 @@ With it, a Quickplay match is played with rollback netplay ([technical guide](TE
 
 - **Both players need it.** As the match is set up, the two games agree on rollback within 15 seconds; when the other game has it off (or is an older build), the match is played with the game's own netcode, as without it. A build from before rollback was on by default has it off unless its player turned it on with `SSBU_RB=1` and `SSBU_RB_NET=online`.
 - **Two players.** A Quickplay match of three or four players is played with the game's own netcode.
-- **Input delay:** chosen from the round trip the two games measure as the match is set up (the same on both). `SSBU_RB_NET=online,<frames>` sets it by hand.
+- **Input delay:** chosen from the round trip the two games measure as the match is set up (the same on both). Auto is the only choice in the launcher (0.6.0); `SSBU_RB_NET=online,<frames>` sets it by hand, for tests only (the launcher never sets it).
+- **Ping on screen:** in the fight, left of the other player's stock icons: a signal icon of four bars and the round trip to that player's game in ms (green up to 60, yellow up to 120, red above), then the input delay in frames and how it was chosen, for example `48  2f auto` (`fixed`: set by hand). The round trip is the median of the last five quarter-second measurements, so one late packet is no spike; `--` when nothing has come from that player for 3 seconds. In a rollback fight of three or four players the pings are one row at the top, `P2 48   P3 60   2f auto`. **Settings -> Online -> Ping in online fights** in the launcher turns it off (`net_ping = 0` in `display.ini`); `SSBU_NET_PING=0` / `1` wins over it. It also hides the ping list shown in a room outside fights. Only rollback fights show it: a match played with the game's own netcode has no ping of its own to show, and rollback runs on Windows only.
 - **Desyncs and lost players:** both games compare a hash of the fight every few frames. If the other game stops answering for 8 seconds, or the two go out of sync, a box says so and the game writes `reports\rollback_<date>_<time>.txt` with its last rollback lines: send it with `play.log`.
 
 How it behaves at a given round trip (two games on one PC, normal speed, the round trip simulated with `SSBU_NET_SIM`; a frame is 16.7 ms):
@@ -159,6 +161,8 @@ How it behaves at a given round trip (two games on one PC, normal speed, the rou
 | ~115 ms | 2 (auto) | 790-1280 | mostly 2-3 | 13-15 ms (41 ms) | none | identical |
 
 A re-run under 16.7 ms is not seen; one over it shows as a frame late. That is why the delay is the one-way trip in frames less two (1 only under 15 ms round trip, a home network; otherwise at least 2, up to ~150 ms round trip 2, at most 9): with less, the re-runs get longer than a frame and the game waits for the other player's inputs; with more, every press waits longer. Since 2026-11-24 a catch-up costs about 3 ms plus 1.8 ms a frame re-run, so at 141 ms one way delay 6 (before: 8) had 1-3 % of catch-ups over the frame and almost no waits; delay 5 up to 18 %, and 4 or less waited for inputs hundreds of times a fight. (Before that, with costlier catch-ups, the rule was the trip less one, and from 100 ms one way the whole trip.) The floor of 2 comes from a live two-PC match at a 40 ms round trip, with people playing: delay 1 made 1263 rollbacks in one fight, ran at about 50 frames a second and desynced; delay 2 made 15 rollbacks in two fights, 60 frames a second, in sync. The table above is from before it. The bots of these tests press something every few frames, far more changes than a person makes, so a real match rolls back less. "Fight hashes at the end": every frame's hash, as each game kept it once both players' inputs were known, compared over the whole match.
+
+Since 0.5.4 the Auto delay is SSBU Arena's Auto V2 (`SSBU_RB_AUTO_DELAY_V2`, default on; `=0` the rule above): `ceil(round trip / 2 / 16.7 ms + 0.25) - 1` frames, at least 2 (1 under 15 ms), at most 9. Round trip -> delay: 15-91 ms 2, 92-125 3, 126-158 4, 159-191 5, 192-225 6, 226-258 7, 259-291 8, then 9 - one frame more than before from 92 ms. Measured with the pad sent at its read (`SSBU_RB_EARLY_SEND`), pairs on one PC: frames over 25 ms on both games in a minute's fight went from 21-42 to 5 at 100 ms, from about 90 to 8 at 150 ms; the frame of delay buys back the catch-ups that miss the frame, which players see as stutter.
 
 Two games on one PC against a local lobby on 127.0.0.1:39421, for a test (each game in a folder of its own, with its own save and `netplay_id.txt`):
 
@@ -209,6 +213,17 @@ Private rooms always go through the host.
 ## Private room
 
 One player hosts a room on their own PC; the others join it with the host's address. Agree on a room name first, for example `smash`.
+
+### From the launcher or the settings menu
+
+No batch files and no server. In the launcher, **PLAY → Host / Join** starts the game once with your enabled mods (the host and the joiner need the same mods, as in any room); your mod list and settings stay as they are.
+
+- **Host:** open **Host / Join**, then press **Host**. The game copies your room code to the clipboard (settings menu: **Online → Copy room code** copies it again). In the game: **Local Wireless → Create a Room**. The code contains your internet address: share it only with people you trust.
+- **Friends:** open **Host / Join**, type or paste the host's room code, then **Join**. In the game: **Local Wireless → Rooms List**.
+
+To host or join at every start instead, set **Play online in** in the game's settings menu (below); a typed room code also works as the launcher's **Your own server**.
+
+In the game's settings menu these are **Online → Play online in → host a room (this PC)** and **your own server**; in `online_server.txt`, the host's line is `host` (or `host ourroom`). The router and firewall notes below apply the same way.
 
 ### The host
 
@@ -338,7 +353,12 @@ The public lobby's game server log names players by name, player ID and account 
 | `SSBU_NET_LOG=1` / `2` | Network logging: a summary, or more detail. |
 | `SSBU_RB_NET=relay[,<player>[,<delay>,<frames>]]` | With `SSBU_RB=1`: rollback netplay's messages through this netplay connection. `<player>`: `auto` (by address in the room), `0`-`3`, or `-1` (the host gives one). With no `<delay>`, the host chooses it from the measured round trip at the start, with the same rule as Online matches (below) (before 2026-11-24 it was a fixed 2, which waited for the other player's pads almost every frame on a long trip). See [above](#rollback-netplay-through-the-lobby-or-a-private-room). |
 | `SSBU_RB_NET=online[,<delay>]` | The game's own matches with rollback: Quickplay ([Rollback in Online mode](#rollback-in-online-mode)) and Local Wireless rooms ([Rollback in Local Wireless rooms](#rollback-in-local-wireless-rooms)); the players and their numbers come from each match. The default for a game started with `--online`. |
+| `SSBU_NET_PING=0/1` | The ping and the input delay on screen in online rollback fights, and the room's ping list ([Rollback in Online mode](#rollback-in-online-mode)). Default `1`; over `display.ini`'s `net_ping`, which the launcher's **Ping in online fights** writes. |
 | `SSBU_RB=0` | No rollback: the game's own netcode for every match, also when started with `--online` (as **Online > Rollback netcode** off). `SSBU_RB_NET=off` keeps the savestates but no rollback netplay. |
+| `SSBU_NET_PENALTY=game` | Tests: the game's own online penalty and its temporary bans, as the game has them. Unset (the default), the penalty is off: no ban, its records dropped, `[net] penalty:` lines in the log (`SSBU_NET_PENALTY_LOG=0`: none). `SSBU_NET_PENALTY_TEST=<n>[,<frames>[,<kind>]]` adds n records of that kind (default 6, "disconnected") once, that many menu frames (1800) into an online start, and logs what the game's own check and OpenSmash's say. |
+| `SSBU_ELITE_SMASH=game` | Tests: the game's own Elite Smash checks. Unset (the default), Elite Smash is off: no Elite badge, popup or button, no Elite notes, no Elite matchmaking, whatever the server sends (OpenSmash has mastery points; ranked play is SSBU Arena's). |
+| `SSBU_MASTERY_TAG=0` | The Online results' tag shows the game's own number (its Global Smash Power) instead of your mastery points of the fighter you played, before and after the match. On by default; the points before come from the official lobbies with your account, the points added are what the match should earn (the lobby's own count, in the launcher, can add the first win of the day or apply its caps). |
+| `SSBU_MASTERY_PANEL=0` | The Online character select's panel shows the game's own numbers (Global Smash Power) instead of your mastery points of the fighter under the cursor (row 1) and "---" (rows 2 and 3). On by default. |
 | `SSBU_ONLINE_COUNTRY` | The country Online mode reports, as two letters such as `GB`. Default `US`. |
 | `SSBU_ONLINE_SERVER` | `off` turns Online mode off. Otherwise the game server's address inside the lobby, `10.13.0.1:60000` by default; only for tests. |
 

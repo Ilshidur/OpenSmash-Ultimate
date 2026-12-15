@@ -86,6 +86,11 @@ int display_present_sync(void);
 int display_pacing_vrr(void);
 /* `display` pacing on a monitor 60 does not divide (144, 165 Hz): Vulkan presents with mailbox there, FIFO without it. */
 int display_present_odd_rate(void);
+/* (#691) Vulkan without mailbox (AMD's, Intel's drivers on Windows): 1 when clock / display pacing should present with FIFO
+ * instead of immediate - a borderless or full-screen window (immediate tears there) on a monitor clearly faster than
+ * display.ini's frame_rate (FIFO then never queues frames up). SSBU_VK_TEARFREE=0: never. _hz: the monitor's rate looked at. */
+int display_fifo_tearfree(void);
+int display_fifo_tearfree_hz(void);
 /* The vsync thread: returns when the next refresh the game sees is due. */
 void display_wait_tick(void);
 /* frame_rate = 60 | 120 | 240 (display.ini, SSBU_FRAME_RATE; the settings menu changes it at once): how many times a
@@ -113,6 +118,7 @@ void display_settings(DisplaySettings *out);
 const char *display_ini_path(void);
 int display_overlay(void);                /* overlay = 1: the frame-rate overlay shows from the start */
 float display_overlay_scale(void);        /* overlay_scale = 0.25-2: the overlay's size */
+int display_net_ping(void);               /* net_ping = 1 (SSBU_NET_PING wins): the ping in online rollback fights (net_ping.h) */
 void display_set_mode(int mode);          /* DISPLAY_*: the window switches now (and F11 goes back to it) */
 int display_take_mode(void);              /* (Linux, the window's loop) a mode asked for, or -1 */
 void display_set_pacing(Pacing pacing);
@@ -142,3 +148,5 @@ int gpu_timestamps_on(void);
 void gpu_frame_time_push(double work_ms, long long submit_qpc, long long end_qpc);
 double gpu_frame_ms_last(void);                    /* the last frame timed, ms; -1 before any */
 int gpu_frame_ms_stats(double *p50, double *p95);  /* the last 120 frames timed: their count, p50 and p95 in ms */
+/* text onto the clipboard, as the game window's: 1 done (Windows only; gpu_display.c) */
+int display_clipboard_copy(const char *text);

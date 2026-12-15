@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import secrets
 import socket
@@ -149,8 +150,19 @@ def save(root, t):
     path = token_path(root)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(format_token(t))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(format_token(t))
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     os.replace(tmp, path)
 
 
@@ -317,7 +329,7 @@ def lobbies(server_line="", root=None):
     out = server_region.official_lobbies(root)   # (the one played on first, then the other regions')
     words = (server_line or "").split()
     host = words[0] if words else ""
-    if host and host.lower() not in ("off", "lan") and not means_official(host, root):
+    if host and host.lower() not in ("off", "lan", "host") and not re.fullmatch(r"[0-7OILoil][0-9A-TV-Za-tv-z]{4}-?[0-9A-TV-Za-tv-z]{5}", host) and not means_official(host, root):
         if ":" not in host:
             host += ":39420"
         if host.lower() not in (x.lower() for x in out):
@@ -409,6 +421,30 @@ FIGHTER_KEYS = {
 def switch_on(name):
     """A switch that is on unless the variable says 0 / off / false."""
     return (os.environ.get(name) or "").strip().lower() not in ("0", "off", "false")
+
+
+# How often the accounts service (Supabase) is asked for what the page shows of everyone (the top mastery, SSBU Arena's
+# ranked board): at most every 5 minutes, with a random 0..30 s more so the launchers do not ask in the same second
+# (OpenSmash.Core/CommunityPoll.cs). OPENSMASH_COMMUNITY_POLL_S=<seconds> (30..3600, default 300); 60 is the old pace.
+POLL_DEFAULT_S, POLL_MIN_S, POLL_MAX_S, POLL_JITTER_S = 300, 30, 3600, 30
+
+
+def poll_seconds(value=None):
+    """The interval OPENSMASH_COMMUNITY_POLL_S gives (none or not a number: 300 s), within 30..3600."""
+    raw = os.environ.get("OPENSMASH_COMMUNITY_POLL_S") if value is None else value
+    try:
+        s = int(str(raw).strip())
+    except (TypeError, ValueError):
+        s = POLL_DEFAULT_S
+    if s <= 0:
+        s = POLL_DEFAULT_S
+    return max(POLL_MIN_S, min(POLL_MAX_S, s))
+
+
+def poll_next(interval=None, rnd=random.random):
+    """The wait before the accounts service is asked again: the interval and a random 0..30 s (none at 60 s or less)."""
+    interval = poll_seconds() if interval is None else interval
+    return interval if interval <= 60 else interval + POLL_JITTER_S * min(1.0, max(0.0, rnd()))
 
 
 def fighter_key(k):
@@ -565,13 +601,28 @@ def fighter_key_any(v):
     return _ALIAS.get(_squash(s)) or None
 
 
+def icon_pack_on(env=None):
+    """(v0.5.5) The icons come from the release's opensmash-fighter-icons.zip on this computer (OpenSmash.Core/Fighters.cs's
+    OPENSMASH_ICON_PACK, default on), served by this launcher at /fighter-icon/<folder>.png, never from ssbuarena.com;
+    OPENSMASH_ICON_PACK=0: SSBU Arena's .webp per fighter, as 0.5.4."""
+    env = os.environ if env is None else env
+    return (env.get("OPENSMASH_ICON_PACK") or "").strip().lower() not in ("0", "off", "false")
+
+
 def fighter_icon(v):
-    """{"name", "icon"} of a fighter (any spelling): its stock icon as SSBU Arena serves it, "" when there is none."""
+    """{"name", "icon"} of a fighter (any spelling): its stock icon, "" when there is none. The icon pack (icon_pack_on):
+    this launcher's /fighter-icon/<folder>.png (a 404 when the zip is not here: the page shows the initial); else the
+    .webp as SSBU Arena serves it."""
     k = fighter_key_any(v)
     if not k:
         return {"name": str(v or "").strip()[:40], "icon": ""}
     folder = _ICON_FOLDER_OF.get(k, k)
-    icon = f"{ICON_BASE}{folder}/{_COSTUME.get(folder, 1)}.webp" if folder in _ICON_FOLDERS else ""
+    if folder not in _ICON_FOLDERS:
+        icon = ""
+    elif icon_pack_on():
+        icon = f"/fighter-icon/{folder}.png"
+    else:
+        icon = f"{ICON_BASE}{folder}/{_COSTUME.get(folder, 1)}.webp"
     return {"name": fighter_key_name(k), "icon": icon}
 
 
@@ -693,7 +744,7 @@ def hide_body(nsa):
     return json.dumps({"player": player, "t": now, "name": "", "discord": "", "sig": sign(nsa, "profile", player, now, "\n")}).encode()
 
 
-def set_shown(root, t, shown, where, send=_send):
+def set_shown(root, t, shown, where, send=_send, official_only=False):
     """Remembers the choice and tells the lobbies where: POST /gsp/link with the token's access token (the lobby verifies
     it with Discord), retried once with the NSA id as "key" when the lobby does not know this install yet. Without a
     token (or when the lobby refuses it) a hide is sent as the old profile call. How many lobbies took it."""
@@ -704,10 +755,11 @@ def set_shown(root, t, shown, where, send=_send):
     if not nsa:
         return 0
     token = (t or {}).get("access_token") or ""
+    official = {x.lower() for x in server_region.official_lobbies(root)} if (token and official_only) else None
     took = 0
     for lobby in where:
         ok = False
-        if token:
+        if token and (official is None or lobby.lower() in official):
             url = f"http://{lobby}/gsp/link"
             code, answer = send(url, link_body(nsa, token, shown))
             if code == 403 and answer.get("error") == "unknown player":
@@ -747,6 +799,7 @@ class Account:
         self.mastery_at = 0
         self.mastery_mine = None   # (mastery_view: the last answers kept while a lobby is down)
         self.mastery_top = None
+        self.top_next = 0   # (when the top mastery may be asked again: the accounts service, poll_next())
 
     def client_id(self):
         return app_id(self.program_dir)
@@ -772,11 +825,11 @@ class Account:
 
     def sign_out(self):
         if shows_name(self.root):
-            set_shown(self.root, load(self.root), False, self.lobbies())
+            set_shown(self.root, load(self.root), False, self.lobbies(), official_only=True)
         sign_out(self.root)
 
     def set_shown(self, shown):
-        took = set_shown(self.root, current(self.root, self.client_id()), shown, self.lobbies())
+        took = set_shown(self.root, current(self.root, self.client_id()), shown, self.lobbies(), official_only=True)
         self.error = "Play online once first: then your name can be shown." if shown and not took and not nsa_id(self.root) else ""
         return {"ok": True, "lobbies": took}
 
@@ -793,8 +846,9 @@ class Account:
         return self.mine
 
     def mastery_view(self, me=mastery_me, board=mastery_board, service=service_board):
-        """What the page shows of the mastery points and the SSBU Arena card (asked again at most once a minute). The top
-        list: the accounts service's board, the lobbies' lists only when it fails."""
+        """What the page shows of the mastery points and the SSBU Arena card. The player's own points (the lobbies) are
+        asked again at most once a minute; the top list (the accounts service's board, the lobbies' lists only when it
+        fails) at most every 5 minutes (poll_seconds)."""
         out = {"on": switch_on("OPENSMASH_MASTERY_UI"), "arena_card": switch_on("OPENSMASH_ARENA_CARD"),
                "top_on": switch_on("OPENSMASH_TOP_MASTERY"), "arena_url": ARENA_DOWNLOAD}
         if not out["on"]:
@@ -803,11 +857,12 @@ class Account:
             self.mastery_at = time.time()
             got = me(self.root)
             self.mastery_mine = got if got is not None else self.mastery_mine
-            if out["top_on"]:
-                top = service(self.root)
-                if top is None:
-                    top = board(self.root)
-                self.mastery_top = top if top is not None else self.mastery_top
+        if out["top_on"] and time.time() >= self.top_next:
+            self.top_next = time.time() + poll_next()
+            top = service(self.root)
+            if top is None:
+                top = board(self.root)
+            self.mastery_top = top if top is not None else self.mastery_top
         mine = self.mastery_mine
         out.update({"ticket": stored_ticket(self.root) is not None, "available": mine is not None, "fighters": mine or [],
                     "total": sum(f["points"] for f in mine or []), "games": sum(f["games"] for f in mine or []),
@@ -815,13 +870,14 @@ class Account:
         return out
 
     def ranked_view(self, region=None, board=ranked_board):
-        """The Competitive page: SSBU Arena's ranked top 10 for a region (None: all), asked again at most every 30 s a region;
+        """The Competitive page: SSBU Arena's ranked top 10 for a region (None: all), asked again at most every 5 minutes a
+        region (the accounts service: poll_seconds);
         rows None while nothing answered (the last answer kept while the service is down)."""
         region = region if region in RANKED_REGIONS else None
         cache = self.__dict__.setdefault("ranked", {})
         at, rows = cache.get(region, (0, None))
         failed = False
-        if time.time() - at > 30:
+        if time.time() - at > poll_seconds() - 5:
             got = board(self.root, region)
             failed = got is None
             rows = got if got is not None else rows
@@ -837,7 +893,7 @@ class Account:
             return out
         if shows_name(self.root) and not self.told:   # (the name the lobbies show follows the account's: once a start)
             self.told = True
-            threading.Thread(target=set_shown, args=(self.root, t, True, self.lobbies()), daemon=True).start()
+            threading.Thread(target=set_shown, args=(self.root, t, True, self.lobbies()), kwargs={"official_only": True}, daemon=True).start()
         nsa = nsa_id(self.root)
         rank, fighter_ranks = ranks_in(self._board(), account_hash(t["user_id"]) if t.get("user_id") else "")
         out.update({"name": t.get("display_name") or t.get("username") or "", "avatar": avatar_url(t), "rank": rank,

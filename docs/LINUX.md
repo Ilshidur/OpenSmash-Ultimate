@@ -85,9 +85,21 @@ in a dialog (`tools/linux/askpass.sh`: zenity, kdialog or ssh-askpass). The note
 - **Steam Deck (SteamOS):** run `sudo steamos-readonly disable` (and `passwd`, if the `deck` user
   has no password) in Konsole first.
 - **Bazzite** and other image-based systems: the packages may only arrive after a restart. The log
-  says so. Restart, then press *Set up and build* again.
+  says so. Restart, then press *Set up and build* again. See [Image-based systems](#image-based-systems)
+  if rpm-ostree cannot add them at all.
 
 Run the setup in Desktop Mode. A password dialog may not show in Game Mode.
+
+### Image-based systems
+
+On Fedora's image-based systems (Silverblue, Kinoite, Bazzite, Bluefin, Aurora and the like) the setup
+adds its packages with `rpm-ostree`. Some images leave out packages that the build's packages need: on
+Bazzite with Fedora 45, `SDL2-devel` comes from `sdl2-compat-devel`, which needs `mesa-libGLU-devel`,
+and Bazzite's own mesa means Fedora's is "filtered out by exclude filtering" (#464). rpm-ostree then
+says it "could not depsolve", and no restart or retry changes that. Set up and build inside a Fedora
+container where `dnf` works (a `toolbox` or `distrobox` of the same Fedora version), and start the game
+from that container too, since the game's libraries are the container's. This route is reported by
+players; it has not been checked by us yet.
 
 ### Steam Deck and Game Mode
 
@@ -275,6 +287,12 @@ and remembers what it drew in `warm.done`; a lock file keeps two passes apart. A
 fails (no Vulkan GPU, say) does not fail Prepare Shaders: the compiled shaders are kept and the
 game makes the missing GPU code at first use as before. `--no-warm` skips it.
 
+While the game runs, both wait for it: the compile sends its workers no new shader, and the warm pass
+stops after the programs it is drawing (or does not start), then carries on from `warm.done` once the
+game has closed. Each game holds `dump/shadercache/game.lock` (shared) while it runs; that is how they
+know. The launcher starts this preparation by itself in the background when shaders are missing, so a
+game started meanwhile, on a Steam Deck especially, no longer shares its processor and graphics with it.
+
 It runs after every successful compile, and draws only what `warm.done` says an earlier pass has
 not drawn, so running Prepare Shaders again to compile a few new shaders costs little. `warm.done`
 is keyed by this game, DXVK's libraries and the Vulkan driver's ICD manifest and library (Mesa's
@@ -297,8 +315,13 @@ On an NVIDIA card, the driver's compiled GPU code goes in `dump/shadercache/nvid
 and the game set `__GL_SHADER_DISK_CACHE_PATH` there), not in `~/.cache/nvidia/GLCache`. That shared folder is
 capped as a whole by `__GL_SHADER_DISK_CACHE_SIZE` (the driver's default is small): when other programs had
 filled it, the driver kept almost nothing the warm pass compiled, and new moves stuttered as if no shaders were
-prepared. With no size set, `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1` keeps the driver from trimming the game's
-folder. Setting `__GL_SHADER_DISK_CACHE_PATH` yourself, or `SSBU_NV_CACHE=0`, keeps the driver's own folder.
+prepared. The game sets it before SDL makes its window, since SDL loads the Vulkan driver then and the driver
+reads the variable as it loads (#638: before, the game's own runs kept using `~/.cache/nvidia/GLCache`;
+`SSBU_NV_CACHE_EARLY=0` sets it later, as v0.5.4 did). With no size set, `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1`
+keeps the driver from trimming the game's folder, and `__GL_SHADER_DISK_CACHE_SIZE` is set to `SSBU_NV_CACHE_GB`
+(8 GB by default, in bytes as the driver reads it; the driver's own default stopped a warm pass at about 1 GiB;
+`SSBU_NV_CACHE_GB=0`: not set). Setting `__GL_SHADER_DISK_CACHE_PATH` yourself, or `SSBU_NV_CACHE=0`, keeps the
+driver's own folder.
 
 The rest of this guide is about the package from Windows, apart from those sections.
 
@@ -527,7 +550,7 @@ back.
 | A black window, or `cannot create the window` / DXVK errors in the log | Run `vulkaninfo --summary`. If it lists no device, install `mesa-vulkan-drivers`. |
 | No sound | SDL uses PulseAudio or PipeWire. Check the log for `[audio]` lines. |
 | A crash | It writes `reports/crash_<date>_<time>.txt`: the guest function and host frames (`*** host exception`), also at the end of the log. Send it with `build/play.log`. When the port stops the game itself (something it can't do yet), it writes `reports/stopped_*.txt`. |
-| A freeze (no new picture for 5 seconds) | It writes `reports/freeze_*.txt`, again at 30 and 120 seconds: every thread's stack and who holds the renderer's locks. `SSBU_WATCHDOG=0` turns that off. Windows also writes minidumps; Linux doesn't, so a core dump, if your system keeps them, is the closest thing. |
+| A freeze (no new picture for 15 seconds; `SSBU_FREEZE_CONFIRM=0`: 5 seconds, as before) | It writes `reports/freeze_*.txt`, again at 30 and 120 seconds: every thread's stack and who holds the renderer's locks. `SSBU_WATCHDOG=0` turns that off. Windows also writes minidumps; Linux doesn't, so a core dump, if your system keeps them, is the closest thing. |
 | Stutter | `SSBU_HITCH=40 ./run.sh` logs every frame over 40 ms with what the game's main, vsync and renderer threads spent it on (`[hitch]` lines in the log). |
 | Suspected trouble with write tracking | `SSBU_WRITE_WATCH=protect` makes the renderer track CPU writes with page protection instead of the kernel's write tracking (`userfaultfd` + `PAGEMAP_SCAN`, Linux 6.7 and later). Use it only to rule that out. The log's first lines say which one is in use. |
 

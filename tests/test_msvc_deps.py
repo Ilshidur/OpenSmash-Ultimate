@@ -287,6 +287,7 @@ class InstallFlowTests(unittest.TestCase):
                 mock.patch.object(msvc_deps, 'install_llvm', side_effect=lambda keep: calls.append('llvm') or self.LLVM), \
                 mock.patch.object(msvc_deps, 'install_msvc', side_effect=lambda ch, keep: calls.append(('msvc', ch['license'])) or self.MSVC), \
                 mock.patch.object(msvc_deps, 'test_build', side_effect=lambda: calls.append('check')), \
+                mock.patch.object(msvc_deps, 'msvc_files_missing', return_value=[]), \
                 mock.patch('sys.stdin', io.StringIO(answer)), mock.patch.object(msvc_deps, 'log') as log:
             code = msvc_deps.install(accept, agreed=agreed)
         return code, calls, '\n'.join(str(c.args[0]) if c.args else '' for c in log.call_args_list)
@@ -321,6 +322,77 @@ class InstallFlowTests(unittest.TestCase):
         code, calls, shown = self.run_install('', records=(None, self.MSVC))
         self.assertEqual((code, calls), (0, ['llvm', 'check']))
         self.assertNotIn('license', shown.lower())
+
+
+class LostProgramTests(unittest.TestCase):
+    """#639, #651: deps/llvm's record there but clang-cl.exe gone (an antivirus): LLVM is downloaded again."""
+
+    def folder(self, programs):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        for p in programs:
+            path = os.path.join(d, *p.split('/'))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            Path(path).write_bytes(b'exe')
+        Path(d, msvc_deps.RECORD).write_text(json.dumps({'version': msvc_deps.LLVM_VERSION}))
+        return d
+
+    def test_missing_programs(self):
+        d = self.folder(msvc_deps.LLVM_PROGRAMS[1:])
+        self.assertEqual(msvc_deps.llvm_programs_missing(d), ['bin/clang-cl.exe'])
+        self.assertEqual(msvc_deps.llvm_programs_missing(self.folder(msvc_deps.LLVM_PROGRAMS)), [])
+        with mock.patch.dict(os.environ, {'SSBU_LLVM_CHECK_FILES': '0'}):
+            self.assertEqual(msvc_deps.llvm_programs_missing(d), [])
+
+    def install(self, programs, env=None):
+        d = self.folder(programs)
+        with mock.patch.object(msvc_deps, 'LLVM_DIR', d), mock.patch.dict(os.environ, env or {}),                 mock.patch.object(msvc_deps, 'download', side_effect=RuntimeError('downloaded')) as download,                 mock.patch.object(msvc_deps, 'log'):
+            try:
+                record = msvc_deps.install_llvm()
+            except RuntimeError:
+                record = None
+        return record, download
+
+    def test_a_whole_folder_is_kept(self):
+        record, download = self.install(msvc_deps.LLVM_PROGRAMS)
+        self.assertEqual(record['version'], msvc_deps.LLVM_VERSION)
+        download.assert_not_called()
+
+    def test_a_folder_without_clang_cl_is_downloaded_again(self):
+        record, download = self.install(msvc_deps.LLVM_PROGRAMS[1:])
+        self.assertIsNone(record)
+        download.assert_called_once()
+
+    def test_switched_off_the_record_alone_counts(self):
+        record, download = self.install(msvc_deps.LLVM_PROGRAMS[1:], {'SSBU_LLVM_CHECK_FILES': '0'})
+        self.assertIsNotNone(record)
+        download.assert_not_called()
+
+    def test_deps_msvc_with_files_gone_is_downloaded_again_without_asking(self):
+        # (F2B74FAB: deps\msvc's record there, windows.h or a library gone: the terms were accepted then)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        record = {'msvc': '14.50.1', 'sdk': '10.0.26100.0', 'license_accepted': '2026-12-01T10:00:00'}
+        vc = os.path.join(d, 'VC', 'Tools', 'MSVC', '14.50.1')
+        inc = os.path.join(d, 'Windows Kits', '10', 'Include', '10.0.26100.0')
+        for path in ([os.path.join(vc, *h.split('/')) for h in msvc_deps.NEEDED_HEADERS]
+                     + [os.path.join(vc, 'lib', 'x64', n) for n in ('libcmt.lib', 'libvcruntime.lib', 'oldnames.lib')]
+                     + [os.path.join(inc, *h.split('/')) for h in msvc_deps.NEEDED_SDK_HEADERS]):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            Path(path).write_bytes(b'x')
+        Path(d, msvc_deps.RECORD).write_text(json.dumps(record))
+        channel = {'license': 'https://x/license'}
+        with mock.patch.object(msvc_deps, 'MSVC_DIR', d), mock.patch.object(msvc_deps, 'log'), \
+                mock.patch.object(msvc_deps, 'read_channel', return_value=channel), \
+                mock.patch.object(msvc_deps, 'ask_license', side_effect=AssertionError('asked')):
+            self.assertEqual(msvc_deps.msvc_files_missing(record, d), [])
+            self.assertEqual(msvc_deps.agree(), (True, None))
+            gone = os.path.join(inc, *msvc_deps.NEEDED_SDK_HEADERS[0].split('/'))
+            os.remove(gone)
+            self.assertEqual(msvc_deps.msvc_files_missing(record, d), [msvc_deps.NEEDED_SDK_HEADERS[0]])
+            self.assertEqual(msvc_deps.agree(), (True, channel))
+            with mock.patch.dict(os.environ, {'SSBU_MSVC_CHECK_FILES': '0'}):
+                self.assertEqual(msvc_deps.agree(), (True, None))
 
 
 class ToolchainChoiceTests(unittest.TestCase):

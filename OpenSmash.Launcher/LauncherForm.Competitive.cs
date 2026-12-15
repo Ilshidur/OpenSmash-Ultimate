@@ -16,8 +16,7 @@ namespace OpenSmash.Launcher
     // same account (OpenSmash itself has mastery points, no ranking). Its top 10 from the accounts service's public
     // ranked_board (OpenSmash.Core.RankedBoard; All / EU / NA East / SA), each row with the player's fighters (Max_Hamm's stock
     // icons as ssbuarena.com serves them: OpenSmash.Core.Fighters), name#tag, tier (its colour) and rating; the main
-    // button starts SSBU Arena when it is installed (its launcher writes %LOCALAPPDATA%\SSBU Arena\install_path.txt:
-    // OpenSmash.Core.ArenaEdition), else opens its download page; "Full leaderboard" opens ssbuarena.com's. An empty board
+    // button opens the Play page's RANKED card (LauncherForm.Arena.cs: SSBU Arena installed, updated and started from there); "Full leaderboard" opens ssbuarena.com's. An empty board
     // or no answer is said quietly; the page asks again every minute while it is shown.
     // Also here: the fighter icons the home's top mastery and the account card draw.
     public partial class LauncherForm
@@ -34,12 +33,11 @@ namespace OpenSmash.Launcher
 
         async Task RankedRefresh(bool force = false)
         {
-            if (!force && _rankedAsked && DateTime.UtcNow - _rankedAt < TimeSpan.FromSeconds(55)) return;
+            if (!force && _rankedAsked && CommunityPoll.Fresh(_rankedAt, DateTime.UtcNow, CommunityPoll.Interval)) return;   // (the accounts service: at most every 5 minutes)
             if (Interlocked.Exchange(ref _rankedBusy, 1) == 1) return;
             try
             {
                 int region = _rankedRegion;
-                _arenaExe = await Task.Run(() => ArenaEdition.Find());
                 var rows = await RankedBoard.TopAsync(_account, RankedBoard.Regions[region], 10);
                 if (region != _rankedRegion) return;   // (another region was picked meanwhile: its own answer follows)
                 _rankedFailed = rows == null;
@@ -56,8 +54,8 @@ namespace OpenSmash.Launcher
         {
             switch (id)
             {
-                case "comp:arena":
-                    Updater.Log(_repo, ArenaEdition.Open(url => OpenUrl(url)));
+                case "comp:arena":   // (the Play page's RANKED card installs, updates and starts SSBU Arena: LauncherForm.Arena.cs)
+                    ShowRankedCard();
                     return true;
                 case "comp:full":
                     OpenUrl(RankedBoard.LeaderboardPage);
@@ -123,10 +121,14 @@ namespace OpenSmash.Launcher
         }
 
         // ---- the page ------------------------------------------------------------------------------------------------
+        // (0.6.0: the PROFILE page, always in the header: this board on the left, the account, the players online and the top
+        // mastery - the old home page's column, LauncherForm.Community.cs - on the right)
         void PaintCompetitive(Graphics g, int W, int H)
         {
-            float s = _s, x = Gutter * s, cw = W - 2 * x;
-            PaintSectionHead(g, "03 / COMPETITIVE", "COMPETITIVE");
+            float s = _s, x = Gutter * s, colW = 340 * s, cw = W - 2 * x - colW - 28 * s;
+            PaintSectionHead(g, "04 / PROFILE", "PROFILE");
+            PaintCommunity(g, W, H, ContentTop * s, CompetitiveOn ? colW : W - 2 * x);   // (without SSBU Arena: the column alone, across)
+            if (!CompetitiveOn) return;
 
             // the SSBU Arena card: what it is, the main button and the full leaderboard
             float cy = ContentTop * s, ch = 108 * s, cut = 22 * s, pad = 24 * s;
@@ -144,9 +146,12 @@ namespace OpenSmash.Launcher
                 float titlePx = 30 * s, maxTitleW = bx - x - pad - 24 * s;
                 while (titlePx > 18 * s && Theme.TextWidth(g, title, FD(titlePx), 0.3f * s) > maxTitleW) titlePx -= 1 * s;
                 Theme.Label(g, title, FD(titlePx), A(Theme.Text), x + pad, cy + 52 * s, 26 * s, 0.3f * s);
-                Theme.DrawText(g, "Tournament rules, one rating per account, tiers from Bronze to Grandmaster. Same account as OpenSmash.",
-                    FB(14 * s), A(Theme.Muted), x + pad, cy + 84 * s, maxTitleW, 20 * s);
-                string label = _arenaExe != null ? "PLAY SSBU ARENA" : "GET SSBU ARENA";
+                // (ranked is per fighter since 20/11: each fighter has its own rating, tier and board place; the line shrinks to fit)
+                string blurb = "Tournament rules. Each fighter has its own rating and tier.";
+                float blurbPx = 14 * s;
+                while (blurbPx > 11 * s && Theme.TextWidth(g, blurb, FB(blurbPx)) > maxTitleW) blurbPx -= 0.5f * s;
+                Theme.DrawText(g, blurb, FB(blurbPx), A(Theme.Muted), x + pad, cy + 84 * s, maxTitleW, 20 * s);
+                string label = "PLAY RANKED";
                 Theme.ButtonAnimated(g, label, bx, cy + 16 * s, bw, 38 * s, s, primary: true, Hov("comp:arena", _hover == "comp:arena"), true, 13 * s, _alpha, press: Press("comp:arena"));
                 AddHit("comp:arena", bx, cy + 16 * s, bw, 38 * s);
                 Theme.ButtonAnimated(g, "FULL LEADERBOARD  →", bx, cy + 60 * s, bw, 32 * s, s, primary: false, Hov("comp:full", _hover == "comp:full"), true, 12 * s, _alpha, press: Press("comp:full"));
@@ -155,9 +160,10 @@ namespace OpenSmash.Launcher
             }
 
             // the list's head: the region filter and the columns
-            float top = cy + ch + 54 * s;
+            float top = cy + ch + 76 * s;
             float cPos = x + 34 * s, cIcons = x + 52 * s, iconSz = 30 * s, cName = cIcons + 3 * (iconSz + 6 * s) + 14 * s;
-            float cRating = x + cw - 14 * s, cWl = cRating - 120 * s, cTier = cWl - 110 * s - 190 * s;
+            bool compact = cw < 900 * s;
+            float cRating = x + cw - 14 * s, cWl = cRating - (compact ? 86 : 120) * s, cTier = cWl - (compact ? 74 : 110) * s - (compact ? 140 : 190) * s;
             {
                 var st = PushReveal(g, 1);
                 var hf = FM(11 * s);
@@ -206,7 +212,7 @@ namespace OpenSmash.Launcher
                     Theme.Label(g, "Loading...", FB(15 * s), A(Theme.Muted), x, top + 26 * s, 22 * s);
                 else
                 {
-                    // (quietly: an empty board today, or no answer - asked again in a minute)
+                    // (quietly: an empty board today, or no answer - asked again in a few minutes)
                     string big = _rankedFailed ? "NOT AVAILABLE NOW." : "NO RANKED RESULTS YET.";
                     var path = TextPath(big, 40 * s);
                     var b = path.GetBounds();
@@ -214,7 +220,7 @@ namespace OpenSmash.Launcher
                     g.TranslateTransform(x, top + 30 * s - b.Top);
                     using (var pen = new Pen(A(Theme.Dim), Math.Max(1, 1.5f * s))) g.DrawPath(pen, path);
                     g.Restore(ps);
-                    Theme.Label(g, _rankedFailed ? "The ranked board could not be read. It is asked again in a minute."
+                    Theme.Label(g, _rankedFailed ? "The ranked board could not be read. It is asked again in a few minutes."
                                                  : "Ranked 1v1 has just started. Players show here after their placement games in SSBU Arena.",
                         FB(15 * s), A(Theme.Muted), x, top + 30 * s + b.Height + 14 * s, 22 * s);
                 }

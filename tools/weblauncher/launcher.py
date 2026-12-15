@@ -40,6 +40,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -211,7 +212,7 @@ CHOICES = {
                      ("2", "2: 3840x2160 (4K)"), ("3", "3: 5760x3240")],
     "overlay": [("1", "Show it in the corner"), ("0", "Hidden")],
     "hide_cursor": [("1", "When it stops moving"), ("0", "Keep it shown")],
-    "lobby": [("public", "Official lobby (relay only, EU / NA East / SA)"), ("private", "Private lobby (a code)"), ("custom", "Your own server"),
+    "lobby": [("public", "Official lobby (relay only, EU / NA East / SA)"), ("private", "Private lobby (a code)"), ("custom", "Join a friend or your own server"), ("host", "Host a room (your PC)"),
               ("lan", "This network (LAN)"), ("offline", "Offline")],
     # (our regions only, as OpenSmash.Core.OnlineSettings: "auto" in the file - the game's default, the closest - is shown as
     # the region it plays on and written only when one is picked)
@@ -243,8 +244,8 @@ def lobby_from_line(line):
     h = host.lower()
     if not h or h == "off":
         return "offline", code, ""
-    if h == "lan":
-        return "lan", code, ""
+    if h in ("lan", "host"):
+        return h, code, ""
     # ("eos": Epic Online Services, gone in 0.5.0 - the official lobby, as the game reads it; #460: read as "your own
     # server", it stopped Play with "Your own server is eos")
     if h in ("auto", "eos", "na", "eu") or means_public_lobby(h):   # (any region's lobby: the region says which; the older ones mean it too)
@@ -273,7 +274,7 @@ def read_settings(root):
     s["lobby"], s["code"], s["server"] = lobby_from_line(first_line(config_file(root, "online_server.txt")) or "auto")
     launcher_ini = config_file(root, "launcher.ini")
     saved = {k: ini_value(launcher_ini, "opensmash", k) for k in ("code", "server")}
-    if not s["code"] and saved["code"]:
+    if not s["code"] and saved["code"] and s["lobby"] != "host":
         s["code"] = saved["code"]
     if not s["server"] and saved["server"] and not means_public_lobby(saved["server"]):   # (issue #389)
         s["server"] = saved["server"]
@@ -360,16 +361,20 @@ def write_settings(root, values):
         s["lobby"], s["server"] = lobby, host
     # (the Online rules: what the choice does not use reset and written; Direct connections back to "on" when leaving the
     # official servers for a server of one's own or the LAN)
+    if lobby == "host" and before != "host" and "code" not in given:   # (another lobby's code is not the room's name)
+        code = given["code"] = ""
+    if before == "host" and lobby == "private" and not code:   # (hosting keeps launcher.ini's remembered code)
+        code = given["code"] = ini_value(config_file(root, "launcher.ini"), "opensmash", "code") or ""
     s["code"], s["server"] = code, host
     for k in normalize_online(s):
         given[k] = s[k]
     code, host = s["code"], s["server"]
-    if "lobby" in given and before in OFFICIAL_SERVERS and lobby in ("custom", "lan") and "direct" not in values:
+    if "lobby" in given and before in OFFICIAL_SERVERS and lobby in ("custom", "lan", "host") and "direct" not in values:
         s["direct"] = given["direct"] = "on"
     if lobby_changed and lobby == "private" and not code:
         raise Error("Type a lobby code: a word your friends type too.")
-    if lobby_changed and lobby == "custom" and not re.fullmatch(r"[^\s:]+:\d{1,5}", host):
-        raise Error("Your own server is host:port, for example 192.168.1.20:39420.")
+    if lobby_changed and lobby == "custom" and not re.fullmatch(r"[^\s:]+:\d{1,5}|[0-7OILoil][0-9A-TV-Za-tv-z]{4}-?[0-9A-TV-Za-tv-z]{5}", host):
+        raise Error("Type your friend's room code, or a server as host:port.")
     if "name" in given and len(s["name"]) > 64:
         raise Error("The name is 64 letters at most.")
     display = config_file(root, "display.ini")
@@ -385,12 +390,13 @@ def write_settings(root, values):
             set_ini(pads, "general", key, s[key])
     if lobby_changed:
         server = {"offline": "off", "lan": "lan", "private": f"{PUBLIC_LOBBY} {code}",
-                  "custom": host + (f" {code}" if code else "")}.get(lobby, "auto")
+                  "custom": host + (f" {code}" if code else ""),
+                  "host": "host" + (f" {code}" if code else "")}.get(lobby, "auto")
         set_first_line(config_file(root, "online_server.txt"), server)
         launcher_ini = config_file(root, "launcher.ini")
         set_ini(launcher_ini, "opensmash", "lobby", lobby)
         # (a code or a server reset by the choice is reset in the remembered copy too: none comes back stale)
-        if code or ini_value(launcher_ini, "opensmash", "code"):
+        if lobby != "host" and (code or ini_value(launcher_ini, "opensmash", "code")):
             set_ini(launcher_ini, "opensmash", "code", code)
         if host or ini_value(launcher_ini, "opensmash", "server"):
             set_ini(launcher_ini, "opensmash", "server", host)
@@ -870,6 +876,38 @@ class App:
             url += "&back=" + urllib.parse.quote(back, safe="")
         return {"url": url}
 
+    # (v0.5.5) the fighter icons from the release's zip on this computer (discord_account.fighter_icon): beside the
+    # Linux launcher (tools/launcher_fetch.py puts it there) or inside the macOS app; read once, nothing downloaded
+    # (the OpenSmash launcher downloads its own copy). None here: every icon is a 404 and the page shows initials.
+    _icons_lock = threading.Lock()
+    _icons = None
+    ICON_PACKS = ("opensmash-fighter-icons.zip", os.path.join("OpenSmash.Avalonia.app", "Contents", "Resources", "opensmash-fighter-icons.zip"))
+
+    def fighter_icon_png(self, folder):
+        """the PNG of an icon folder from the pack, or None"""
+        if not re.fullmatch(r"[a-z0-9_]{1,32}", folder or ""):
+            return None
+        with self._icons_lock:
+            if self._icons is None:
+                self._icons = {}
+                for rel in self.ICON_PACKS:
+                    path = os.path.join(self.root, rel)
+                    try:
+                        if not os.path.isfile(path) or os.path.getsize(path) > 16 << 20:
+                            continue
+                        with zipfile.ZipFile(path) as z:
+                            for e in z.infolist()[:512]:
+                                m = re.fullmatch(r"([a-z0-9_]{1,32})/1\.png", e.filename)
+                                if m and e.file_size <= 512 * 1024:
+                                    b = z.read(e)
+                                    if b.startswith(b"\x89PNG\r\n\x1a\n"):
+                                        self._icons[m.group(1)] = b
+                    except (OSError, ValueError, zipfile.BadZipFile):
+                        self._icons = {}
+                    if self._icons:
+                        break
+            return self._icons.get(folder)
+
     def api(self, method, path, q, body):
         if path == "/api/ping":
             self.last_ping, self.bye = time.time(), None
@@ -1052,6 +1090,9 @@ def make_handler(app):
                 return self.static(SHARED_UI, path[len("/ui/shared/"):])
             if path.startswith("/ui/"):
                 return self.static(UI, path[4:])
+            if path.startswith("/fighter-icon/") and path.endswith(".png"):
+                png = app.fighter_icon_png(path[len("/fighter-icon/"):-4])
+                return self.send(200, png, "image/png") if png else self.send(404, {"error": "no such icon"})
             if path.startswith("/api/"):
                 body = {}
                 if method == "POST":

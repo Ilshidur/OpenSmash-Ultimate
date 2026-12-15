@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "hle_rb_net.h"
+#include "hle_rb_autodelay.h"   /* (0.6.0: rbn_auto_v5_delay) */
 
 #define MASK (RBN_RING - 1)
 
@@ -12,6 +13,7 @@ typedef struct Remote {
     RbnPad guess[RBN_RING]; uint32_t guess_at[RBN_RING];   /* the guess a frame ran on, until its real pad comes */
     uint32_t newest;                                   /* every frame up to this one received */
     uint32_t gone;                                     /* (v0.9.2) gone from the fight after this frame: none from then on, 0: here */
+    int gone_none;                                     /* gone before its first pad (cutoff 0; gone is then 1): none of its pads is real */
 } Remote;
 #define SAMPLES 32
 /* everything a session keeps, in one place (rbn_state: the test runs two sessions in one process) */
@@ -95,7 +97,7 @@ void rbn_remote(int p, uint32_t frame, RbnPad pad) {
     Remote *r = &remote[p];
     if (frame + RBN_RING <= r->newest + 1 || frame > r->newest + RBN_RING) return;   /* outside the ring */
     if (r->at[frame & MASK] == frame) return;   /* (sent again: it already came) */
-    if (r->gone && frame > r->gone) return;    /* (past its cutoff: none, on every game alike) */
+    if (r->gone && (frame > r->gone || r->gone_none)) return;    /* (past its cutoff: none, on every game alike) */
     pad = rbn_rest(pad);
     r->pad[frame & MASK] = pad; r->at[frame & MASK] = frame;
     while (r->at[(r->newest + 1) & MASK] == r->newest + 1) r->newest++;
@@ -121,7 +123,7 @@ RbnPad rbn_get(int p, uint32_t frame, int *guessed) {
     if (p < 0 || p >= nplayers || !frame) return none;
     if (p == local_player) { RbnPad out = none; rbn_local_get(frame, &out); return out; }
     Remote *r = &remote[p];
-    if (r->gone && frame > r->gone) return none;
+    if (r->gone && (frame > r->gone || r->gone_none)) return none;
     if (r->at[frame & MASK] == frame) return r->pad[frame & MASK];
     /* not here yet: the newest real pad before it, held (a re-run of the frame guesses again, maybe better) */
     RbnPad g = none;
@@ -136,7 +138,10 @@ uint32_t rbn_take_mismatch(void) { uint32_t m = mismatch; mismatch = 0; return m
 void rbn_put_mismatch(uint32_t m) { if (m && (!mismatch || m < mismatch)) mismatch = m; }
 
 /* (a gone player's pads are all known once its real ones up to the cutoff came: none after it) */
-static uint32_t known_up_to(int p) { return remote[p].gone && remote[p].newest >= remote[p].gone ? 0xFFFFFFF0u : remote[p].newest; }
+static uint32_t known_up_to(int p) {
+    return remote[p].gone && (remote[p].gone_none || remote[p].newest >= remote[p].gone) ? 0xFFFFFFF0u : remote[p].newest;
+}
+int rbn_gone_known(int p) { return p >= 0 && p < nplayers && p != local_player && known_up_to(p) == 0xFFFFFFF0u; }
 uint32_t rbn_confirmed(void) {
     uint32_t c = local_newest;
     for (int p = 0; p < nplayers; p++) if (p != local_player && known_up_to(p) < c) c = known_up_to(p);
@@ -154,10 +159,19 @@ int rbn_can_run(uint32_t frame) {
     return 1;
 }
 void rbn_gone(int p, uint32_t after, uint32_t ran) {
-    if (p < 0 || p >= nplayers || p == local_player || !after) return;
+    if (p < 0 || p >= nplayers || p == local_player) return;
     Remote *r = &remote[p];
-    if (r->gone && r->gone <= after) return;   /* (the earliest cutoff heard holds) */
-    r->gone = after;
+    /* (after 0: gone before its first pad - a game that never started the fight. That cutoff was taken as 1 before,
+     * and then frame 1's pad, which never comes, was waited for without end: 0.5.1's freeze report 683764e5, "player 1
+     * is gone from this fight (the host's game never started this fight) after logic frame 1", 1633 times) */
+    if (!after) {
+        if (r->gone_none) return;
+        r->gone_none = 1;
+        if (!r->gone) r->gone = 1;
+    } else {
+        if (r->gone && r->gone <= after) return;   /* (the earliest cutoff heard holds) */
+        r->gone = after;
+    }
     /* frames past the cutoff this game already ran (up to `ran`) on a guess, or on a real pad that came before it
      * left, other than none: run again */
     static const RbnPad none;
@@ -228,7 +242,9 @@ size_t rbn_hello_build(uint8_t *b, size_t cap, const RbnHello *h) {
     b[4] = (uint8_t)(h->input_delay < 0 ? 0 : h->input_delay > 255 ? 255 : h->input_delay);
     b[5] = (uint8_t)(h->players < 0 ? 0 : h->players > RBN_PLAYERS ? RBN_PLAYERS : h->players);
     b[6] = (uint8_t)(h->assign < 0 ? 0 : h->assign > RBN_PLAYERS ? 0 : h->assign);
+    b[7] = (uint8_t)(h->delay_how == 1 || h->delay_how == 2 ? h->delay_how : 0);
     put64(b + 8, h->seed); put64(b + 16, h->t); put64(b + 24, h->echo); put32(b + 32, h->hold);
+    b[36] = (uint8_t)(h->cost >= 1 && h->cost <= 3 ? h->cost : 0);   /* (0.6.0: the Auto delay v5 cost + 1) */
     return RBN_HELLO_BYTES;
 }
 #define RBN_DELAY_MAX 8
@@ -258,9 +274,28 @@ int rbn_online_delay_for_rtt(double rtt_ms) {
      * (33 ms) of input delay back for that; delay 5 there: up to 18 % over the frame; 4 and less waited for pads hundreds
      * of times. At 72 ms one way delay 2: no waits, under 1 % over the frame. */
     if (rtt_ms < 15) return 1;
+    /* SSBU_RB_AUTO_DELAY_V2 (default 1; 0 = the rule below, 0.5.0-0.5.3): SSBU Arena's Auto V2 (its rb_net.c auto_ping_frames,
+     * GPL-3.0-or-later): ceil(RTT / 2 / 16.67 + 0.25) - 1 frames, at least 2, here at most RBN_ONLINE_DELAY_MAX. Round trip ->
+     * delay: 15-91 ms 2 | 92-125 3 | 126-158 4 | 159-191 5 | 192-225 6 | 226-258 7 | 259-291 8 | 292 and more 9. One frame
+     * more than the rule below from 92 ms (two from 192 ms): pairs on one PC, 2026-11-27, with the pad sent at its read
+     * (SSBU_RB_EARLY_SEND), frames over 25 ms a minute on both games: 100 ms delay 2 -> 3: 21-42 -> 5; 150 ms 3 -> 4: 91 -> 8,
+     * 200 ms 4 -> 6; the catch-ups that miss the frame are what players see as stutter, and a catch-up of 3+ frames
+     * costs 10-12 ms on players' PCs (their logs), so the frame of input delay buys most of them back. */
+    {   const char *e = getenv("SSBU_RB_AUTO_DELAY_V2");
+        if (!(e && *e == '0')) {
+            int d = ((int)(rtt_ms + 0.5) * 3 + 25 + 99) / 100 - 1;   /* (ceil(ms * 60 / 2000 + 0.25) - 1 in integers, as Arena's) */
+            return d < 2 ? 2 : d > RBN_ONLINE_DELAY_MAX ? RBN_ONLINE_DELAY_MAX : d;
+        }
+    }
     double one_way = rtt_ms / 2;
     int d = (int)(one_way / (1000.0 / 60) + 0.5) - 2;
     return d < 2 ? 2 : d > RBN_ONLINE_DELAY_MAX ? RBN_ONLINE_DELAY_MAX : d;
+}
+int rbn_auto_v5_delay(long eff_us, int bump, int old) {
+    int d = rbad_v4_frames(eff_us, 1000) + (bump > 0 ? (bump > 2 ? 2 : bump) : 0);
+    if (d < 2) d = 2;
+    if (d > RBAD_V4_MAX) d = RBAD_V4_MAX;
+    return old > d ? old : d;
 }
 int rbn_hello_parse(const uint8_t *b, size_t len, RbnHello *h) {
     /* (a version 1 hello, 16 bytes, is read far enough to say which version the other game speaks) */
@@ -269,7 +304,9 @@ int rbn_hello_parse(const uint8_t *b, size_t len, RbnHello *h) {
     h->player = b[1] == 0xFF ? -1 : b[1]; h->version = b[2]; h->agreed = b[3]; h->seed = get64(b + 8);
     if (len == RBN_HELLO_BYTES) {
         h->input_delay = b[4]; h->players = b[5]; h->assign = b[6] <= RBN_PLAYERS ? b[6] : 0;
+        h->delay_how = b[7] == 1 || b[7] == 2 ? b[7] : 0;
         h->t = get64(b + 16); h->echo = get64(b + 24); h->hold = get32(b + 32);
+        h->cost = b[36] >= 1 && b[36] <= 3 ? b[36] : 0;
     }
     return 1;
 }

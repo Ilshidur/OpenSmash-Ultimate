@@ -5,7 +5,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using OpenSmash.Core;
 
@@ -13,9 +16,187 @@ static class Program
 {
     static int failed, passed;
 
+    // (0.6.0) a tiny HTTP server for the release check: path -> (status, location, body)
+    static (System.Net.Sockets.TcpListener, string) Serve(Func<string, (int, string, string)> answer)
+    {
+        var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                System.Net.Sockets.TcpClient c;
+                try { c = await l.AcceptTcpClientAsync(); } catch { return; }
+                _ = Task.Run(() =>
+                {
+                    using (c)
+                    {
+                        var s = c.GetStream();
+                        var rd = new StreamReader(s, Encoding.ASCII);
+                        string first = rd.ReadLine() ?? "";
+                        while (!string.IsNullOrEmpty(rd.ReadLine())) { }
+                        string path = first.Split(' ').Length > 1 ? first.Split(' ')[1] : "/";
+                        var (code, loc, body) = answer(path);
+                        byte[] b = Encoding.UTF8.GetBytes(body ?? "");
+                        string head = "HTTP/1.1 " + code + " X\r\nContent-Length: " + b.Length + "\r\nConnection: close\r\n" + (loc != null ? "Location: " + loc + "\r\n" : "") + "\r\n";
+                        s.Write(Encoding.ASCII.GetBytes(head)); s.Write(b); s.Flush();
+                    }
+                });
+            }
+        });
+        return (l, "http://127.0.0.1:" + ((IPEndPoint)l.LocalEndpoint).Port);
+    }
+
+    static async Task GitHubFallbackChecks(byte[] exe)
+    {
+        string commit = new string('c', 40), repo = Releases.Repo;
+        string man = "{\"schema\":1,\"version\":\"0.6.0\",\"commit\":\"" + commit + "\",\"channel\":\"stable\",\"game_build\":\"recompile\",\"game_build_minutes\":10," +
+                     "\"launcher\":{\"" + Releases.Platform + "\":{\"file\":\"OpenSmash.exe\",\"sha256\":\"" + Releases.Sha256(exe) + "\"}}}";
+        var parsed = Releases.ParseManifest(man, n => n);
+        Check(parsed.GameBuild == "recompile" && parsed.GameBuildMinutes == 10, "game_build and its minutes read");
+        var plain = Releases.ParseManifest(man.Replace("\"game_build\":\"recompile\",\"game_build_minutes\":10,", "\"game_build\":\"rebuild\","), n => n);
+        Check(plain.GameBuild == null && plain.GameBuildMinutes == 0, "game_build: an unknown kind or none at all is not said");
+        Check(Releases.TagOfRedirect("https://github.com/" + repo + "/releases/tag/v0.6.0") == "v0.6.0", "the tag of releases/latest's redirect");
+        Check(Releases.TagOfRedirect("https://github.com/" + repo + "/releases") == null && Releases.TagOfRedirect(null) == null, "no release: no tag");
+        Check(Releases.TagOfRedirect("https://github.com/" + repo + "/releases/tag/v0.6.0%2F..%2Fx") == null, "a tag with a path in it is refused");
+
+        int pageHits = 0; bool noRelease = false;
+        var (web, webBase) = Serve(path =>
+        {
+            if (path == "/" + repo + "/releases/latest") { pageHits++; return (302, noRelease ? "/" + repo + "/releases" : "/" + repo + "/releases/tag/v0.6.0", ""); }
+            if (path == "/" + repo + "/releases/download/v0.6.0/" + Releases.ManifestName) return (200, null, man);
+            return (404, null, "");
+        });
+        var (api, apiBase) = Serve(path => (403, null, "{\"message\":\"API rate limit exceeded\"}"));
+        int oldRetry = Releases.PageRetryMs;
+        Releases.PageRetryMs = 10;
+        try
+        {
+            Environment.SetEnvironmentVariable("OPENSMASH_GITHUB_API", apiBase);
+            Environment.SetEnvironmentVariable("OPENSMASH_GITHUB_WEB", webBase);
+            var r = await Releases.LatestAsync("stable");
+            Check(r != null && r.Tag == "v0.6.0" && r.Commit == commit && r.GameBuild == "recompile", "API at its limit (403): the release through github.com's page");
+            Check(r != null && r.Launcher[Releases.Platform].Url == webBase + "/" + repo + "/releases/download/v0.6.0/OpenSmash.exe", "the page's release: files from its download address");
+            Check(Releases.LastCheckError == null, "the page answered: no error");
+            r = await Releases.LatestAsync("testing");
+            Check(r != null && r.Tag == "v0.6.0", "testing channel: the page's latest release too");
+            noRelease = true;
+            Check(await Releases.LatestAsync("stable") == null, "the page says no release: none");
+            noRelease = false;
+            web.Stop();
+            string why = "";
+            try { await Releases.LatestAsync("stable"); } catch (HttpRequestException e) { why = e.Message; }
+            Check(why.Contains("HTTP 403 (the request limit)") && Releases.LastCheckError != null, "neither answers: it throws, and says why (" + why + ")");
+        }
+        finally
+        {
+            Releases.PageRetryMs = oldRetry;
+            Environment.SetEnvironmentVariable("OPENSMASH_GITHUB_API", null);
+            Environment.SetEnvironmentVariable("OPENSMASH_GITHUB_WEB", null);
+            try { web.Stop(); } catch { }
+            api.Stop();
+        }
+    }
+
     static void Check(bool ok, string what)
     {
         if (ok) passed++; else { failed++; Console.WriteLine("FAIL " + what); }
+    }
+
+    // ---- the commit the build says it was built from (BuildCommit.cs, tools/build_commit.py), on a made-up build
+    static void BuildCommitChecks()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "os-core-build-commit-" + Guid.NewGuid().ToString("N"));
+        string a = new string('a', 40), b = new string('b', 40);
+        byte[] Made(string value, int pad) => Encoding.ASCII.GetBytes("MZ" + new string('x', pad) + "SSBU-BUILD-COMMIT:" + value + " tail");
+        void Lines(string path, params string[] lines) => File.WriteAllLines(path, lines);
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "tools"));
+            Directory.CreateDirectory(Path.Combine(root, "build"));
+            Lines(Path.Combine(root, "tools", "source_version.txt"), a + " 2026-11-28");
+            Check(BuildCommit.Read(root) == null && !BuildCommit.Behind(root, a), "build commit: no program, nothing behind");
+            File.WriteAllBytes(BuildCommit.Program(root), Encoding.ASCII.GetBytes("MZ a build of before v0.5.5"));
+            Check(BuildCommit.Read(root) == null, "build commit: a program without the marker says none");
+            Check(BuildCommit.Behind(root, a) == OperatingSystem.IsWindows(), "build commit: a build of before v0.5.5 is behind (Windows)");
+            Check(BuildCommit.Reported(root) == a, "build commit: a report names the sources' then");
+            File.WriteAllBytes(BuildCommit.Program(root), Made(new string('?', 40), 5 << 20));   // (past the first 4 MB read)
+            Check(BuildCommit.Read(root) == "", "build commit: the marker never written, found through the file");
+            Check(!BuildCommit.Behind(root, a), "build commit: never written is not behind (the dates decide)");
+            File.WriteAllBytes(BuildCommit.Program(root), Made(b, 100));
+            Check(BuildCommit.Read(root) == b, "build commit: read through the file");
+            Lines(BuildCommit.RecordFile(root), "# x", "commit " + b, "exe_at " + (2 + 100 + 18));
+            Check(BuildCommit.Read(root, scan: false) == b, "build commit: read where the record says");
+            Check(BuildCommit.Reported(root) == b, "build commit: a report names the build's");
+            Check(BuildCommit.Behind(root, a) == OperatingSystem.IsWindows(), "build commit: another commit than the sources' is behind");
+            Check(VersionInfo.Line(root).Contains("BUILD bbbbbbb"), "build commit: shown when it is not the sources': " + VersionInfo.Line(root));
+            File.AppendAllLines(BuildCommit.RecordFile(root), new[] { "current " + new string('c', 40) + " " + a });
+            Check(!BuildCommit.Behind(root, a), "build commit: current for the sources (an update of the launcher only)");
+            Lines(BuildCommit.RecordFile(root), "exe_at 7");   // (wrong: looked for)
+            Check(BuildCommit.Read(root) == b && BuildCommit.Read(root, scan: false) == null, "build commit: a wrong record is not trusted");
+            File.WriteAllBytes(BuildCommit.Program(root), Made(a, 100));
+            Check(!BuildCommit.Behind(root, a) && !VersionInfo.Line(root).Contains("BUILD"), "build commit: the sources' commit");
+            Environment.SetEnvironmentVariable(BuildCommit.Variable, "0");
+            File.WriteAllBytes(BuildCommit.Program(root), Made(b, 100));
+            Lines(BuildCommit.RecordFile(root), "exe_at 120");
+            Check(!BuildCommit.Behind(root, a) && BuildCommit.Reported(root) == a && !VersionInfo.Line(root).Contains("BUILD"),
+                  "build commit: SSBU_BUILD_COMMIT_CHECK=0, the sources' as before");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(BuildCommit.Variable, null);
+            try { Directory.Delete(root, true); } catch { }
+        }
+    }
+
+    // ---- a crash without a report: one made from the game's exit code (ExitCodeReport.cs, CrashReport.Pending)
+    static void ExitCodeChecks()
+    {
+        Check(ExitCodeReport.On(null) && ExitCodeReport.On("1") && !ExitCodeReport.On("0") && !ExitCodeReport.On(" OFF "), "exit report: on unless 0/off");
+        foreach (uint c in new uint[] { 0xC0000409, 0xC0000374, 0xC0000005, 0xC00000FD, 0xE06D7363, 0x80000003, 0x40000015, 0xC0000420, 0xC0000602 })
+            Check(ExitCodeReport.Abnormal(unchecked((int)c), true), "exit report: a crash code is reported: " + c.ToString("X8"));
+        foreach (int c in new[] { 0, 1, 2, 3, 4, 99, -1, unchecked((int)0xC000013A), 0x40010004 })
+            Check(!ExitCodeReport.Abnormal(c, true), "exit report: a normal quit or an end from outside is not: " + c);
+        Check(ExitCodeReport.Abnormal(5, true) && ExitCodeReport.Abnormal(6, true) && ExitCodeReport.Abnormal(5, false), "exit report: the runtime's own crash exits (no report file came)");
+        Check(ExitCodeReport.Abnormal(139, false) && ExitCodeReport.Abnormal(134, false) && ExitCodeReport.Abnormal(135, false) && !ExitCodeReport.Abnormal(137, false)
+              && !ExitCodeReport.Abnormal(143, false) && !ExitCodeReport.Abnormal(0, false) && !ExitCodeReport.Abnormal(1, false) && !ExitCodeReport.Abnormal(138, false),
+              "exit report: Linux's crash signals, not SIGKILL/SIGTERM");
+        Check(ExitCodeReport.Abnormal(138, false, true) && !ExitCodeReport.Abnormal(135, false, true), "exit report: macOS's SIGBUS is 10");
+        Check(ExitCodeReport.Describe(unchecked((int)0xC0000409), true) == "exit code 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN)", "exit report: " + ExitCodeReport.Describe(unchecked((int)0xC0000409), true));
+        Check(ExitCodeReport.Describe(unchecked((int)0xC0000374), true) == "exit code 0xC0000374 (STATUS_HEAP_CORRUPTION)", "exit report: heap corruption named");
+        Check(ExitCodeReport.Describe(unchecked((int)0xC1234567), true) == "exit code 0xC1234567", "exit report: an unknown code by its number");
+        Check(ExitCodeReport.Describe(139, false) == "exit code 139 (signal 11 SIGSEGV)", "exit report: " + ExitCodeReport.Describe(139, false));
+        string root = Path.Combine(Path.GetTempPath(), "os-core-exit-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "build"));
+            Directory.CreateDirectory(Path.Combine(root, "reports"));
+            string log = Path.Combine(root, "build", "play.log");
+            var sb = new StringBuilder("[gpu] Vulkan device: Made Up GPU 9000\n");
+            for (int i = 0; sb.Length < 64 * 1024; i++) sb.Append("[rb] made-up line ").Append(i).Append('\n');
+            sb.Append("[rb] the last made-up line before the end\n");
+            File.WriteAllText(log, sb.ToString());
+            DateTime started = DateTime.UtcNow.AddSeconds(-5);
+            int ff = unchecked((int)0xC0000409);
+            var p = CrashReport.Pending(root, started, ff, true, false, null);
+            Check(p != null && p.Value.Kind == "crash" && p.Value.File == null && p.Value.ExitCode == ff, "exit report: a fast fail with no report file is sent as a crash");
+            Check(CrashReport.Pending(root, started, ff, true, false, "0") == null, "exit report: OPENSMASH_EXIT_REPORT=0, nothing as before");
+            Check(CrashReport.Pending(root, started, 0, true, false, null) == null && CrashReport.Pending(root, started, null, true, false, null) == null
+                  && CrashReport.Pending(root, started, -1, true, false, null) == null, "exit report: a normal quit, an unknown code, the launcher's kill: nothing");
+            string text = CrashReport.Clean(ExitCodeReport.Text(ff, true, false, log), root);
+            Check(CrashReport.Title(text, "crash") == "exit code 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN)", "exit report: its title: " + CrashReport.Title(text, "crash"));
+            Check(text.Contains("fast fail") && text.EndsWith("[rb] the last made-up line before the end\n") && Encoding.UTF8.GetByteCount(text) < ExitCodeReport.TailBytes + 1024
+                  && text.Contains("\n[rb] made-up line ") && !text.Contains("Made Up GPU"), "exit report: the meaning and play.log's last lines, whole, within the cap");
+            Check(ExitCodeReport.Text(ff, true, false, Path.Combine(root, "none.log")).Contains("(no play.log)"), "exit report: no log");
+            // a report the game wrote comes first: the exit code is not used then
+            string crash = Path.Combine(root, "reports", "crash_20261128_120000.txt");
+            File.WriteAllText(crash, "\n*** host exception 0xc0000005 during nnMain: reading address 0x20 (made up)\n");
+            p = CrashReport.Pending(root, started, 5, true, false, null);
+            Check(p != null && p.Value.File == crash && p.Value.Kind == "crash" && p.Value.ExitCode == null, "exit report: the game's own report is sent, not the exit code's");
+            File.SetLastWriteTimeUtc(crash, started.AddMinutes(-10));
+            Check(CrashReport.Pending(root, started, 5, true, false, null)?.File == null, "exit report: an older report does not count: code 5 with none in this run");
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
     }
 
     // ---- "Verify game files" (FileCheck.cs) on a made-up install: whole, then each kind of damage and its repair
@@ -206,8 +387,11 @@ static class Program
         }
     }
 
-    static async Task<int> Main()
+    static async Task<int> Main(string[] args)
     {
+        if (ArenaChecks.Fake(args) is int fakeArena) return fakeArena;   // (this program standing in for SSBU-Arena.exe: ArenaChecks.cs)
+        await SetupReportChecks.Run(Check);   // (v0.5.5: SetupReportChecks.cs)
+        await ArenaChecks.Run(Check);   // (SSBU Arena for the Ranked card: ArenaChecks.cs)
         // ---- versions
         Check(SemVer.Parse("0.5.0") > SemVer.Parse("0.5.0-rc.2"), "release newer than its rc");
         Check(SemVer.Parse("0.5.0-rc.10") > SemVer.Parse("0.5.0-rc.2"), "numeric pre-release parts");
@@ -256,6 +440,9 @@ static class Program
             Check(refused, "a wrong SHA-256 is refused");
             Environment.SetEnvironmentVariable("OPENSMASH_RELEASE_DIR", null);
 
+            // ---- (0.6.0) game_build, and github.com's releases/latest page when the API does not answer
+            await GitHubFallbackChecks(exe);
+
             // ---- installed commit, channel, game outdated
             string root = Path.Combine(dir, "install");
             Directory.CreateDirectory(Path.Combine(root, "tools"));
@@ -264,6 +451,16 @@ static class Program
             Check(!Updater.GameOutdated(r, root), "same commit: up to date");
             File.WriteAllText(Path.Combine(root, "tools", "source_version.txt"), new string('b', 40) + "\n");
             Check(Updater.GameOutdated(r, root), "another commit: outdated");
+            // (0.6.0) never back to an older version (the release 0.5.0)
+            Check(!Updater.GameOutdated(r, root, SemVer.Parse("0.6.0")) && Updater.NewerThanRelease(r, root, SemVer.Parse("0.6.0")),
+                  "a launcher newer than the release: no update back to it");
+            Check(Updater.GameOutdated(r, root, SemVer.Parse("0.5.0")) && !Updater.NewerThanRelease(r, root, SemVer.Parse("0.5.0")),
+                  "the release's own version on another commit: outdated, as before");
+            Check(Updater.GameOutdated(r, root, SemVer.Parse("0.4.9")), "an older launcher: outdated");
+            Check(!Updater.NewerThanRelease(r, root, new SemVer()), "a local build (0.0.0): goes by the commit");
+            Updater.SetChannel(root, "testing");
+            Check(Updater.GameOutdated(r, root, SemVer.Parse("0.6.0")), "testing channel: by the commit, as before");
+            Updater.SetChannel(root, "stable");
             Directory.CreateDirectory(Path.Combine(root, ".git"));
             Check(!Updater.GameOutdated(r, root), "a git checkout is never changed");
             Check(Updater.Channel(root) == "stable", "stable by default");
@@ -569,6 +766,71 @@ static class Program
             Check(RankedBoard.Parse("{\"message\":\"x\"}") == null && RankedBoard.Parse("[]")?.Count == 0, "ranked board: an error is no answer, an empty board is one");
             Check(await RankedBoard.TopAsync(null, null) == null, "ranked board: no accounts service, no answer");
         }
+        // ---- the fighter icons kept on disk (Fighters.Icon): a made-up PNG from a fake address, the requests counted
+        {
+            string iconRoot = Path.Combine(Path.GetTempPath(), "os-core-icons-" + Guid.NewGuid().ToString("N"));
+            string settingsWas = Environment.GetEnvironmentVariable("OPENSMASH_SETTINGS_DIR"), cacheWas = Environment.GetEnvironmentVariable(Fighters.CacheVariable);
+            string packWas = Environment.GetEnvironmentVariable(Fighters.PackVariable);
+            var fake = new FakeIcons();
+            using var http = new HttpClient(fake);
+            try
+            {
+                Environment.SetEnvironmentVariable(Fighters.PackVariable, "0");   // (0.5.4's one PNG per fighter; the pack: IconPackChecks.cs)
+                Environment.SetEnvironmentVariable("OPENSMASH_SETTINGS_DIR", iconRoot);
+                Environment.SetEnvironmentVariable(Fighters.CacheVariable, null);
+                string kept = Path.Combine(iconRoot, "fighter-icons", "jack.png");
+                Check(Fighters.IconCacheDir() == Path.Combine(iconRoot, "fighter-icons"), "fighter icons: kept in the OpenSmash folder (OPENSMASH_SETTINGS_DIR moves it)");
+                Fighters.ForgetIcons();
+                byte[] got = await IconOf(http, "Joker");
+                Check(got != null && got.SequenceEqual(FakeIcons.Png) && fake.Calls == 1 && File.Exists(kept) && File.ReadAllBytes(kept).SequenceEqual(got)
+                      && Directory.GetFiles(Path.GetDirectoryName(kept)).Length == 1, "fighter icons: downloaded once, kept on disk (no temporary file left)");
+                Fighters.ForgetIcons();   // (the launcher started again)
+                got = await IconOf(http, "jack");
+                Check(got != null && got.SequenceEqual(FakeIcons.Png) && fake.Calls == 1, "fighter icons: the kept one is used, nothing asked");
+                File.SetLastWriteTimeUtc(kept, DateTime.UtcNow - Fighters.CacheAge - TimeSpan.FromDays(1));
+                Fighters.ForgetIcons();
+                got = await IconOf(http, "jack");
+                Check(got != null && fake.Calls == 2 && DateTime.UtcNow - File.GetLastWriteTimeUtc(kept) < TimeSpan.FromHours(1), "fighter icons: one older than 30 days is downloaded again");
+                File.WriteAllText(kept, "<html>not a png</html>");
+                Fighters.ForgetIcons();
+                got = await IconOf(http, "jack");
+                Check(got != null && got.SequenceEqual(FakeIcons.Png) && fake.Calls == 3 && File.ReadAllBytes(kept).SequenceEqual(FakeIcons.Png), "fighter icons: a damaged file is downloaded again");
+                // OPENSMASH_ICON_CACHE=0: the memory alone, nothing written
+                string offRoot = iconRoot + "-off";
+                Environment.SetEnvironmentVariable("OPENSMASH_SETTINGS_DIR", offRoot);
+                Environment.SetEnvironmentVariable(Fighters.CacheVariable, "0");
+                Fighters.ForgetIcons();
+                got = await IconOf(http, "Fox");
+                Check(got != null && fake.Calls == 4 && Fighters.IconCacheDir() == null && !Directory.Exists(offRoot), "fighter icons: OPENSMASH_ICON_CACHE=0 writes nothing");
+                Fighters.ForgetIcons();
+                got = await IconOf(http, "Fox");
+                Check(got != null && fake.Calls == 5, "fighter icons: OPENSMASH_ICON_CACHE=0 downloads at each start, as before");
+                // a folder that cannot be made (under a file): the icon all the same
+                Environment.SetEnvironmentVariable(Fighters.CacheVariable, null);
+                string blocker = Path.Combine(iconRoot, "a-file");
+                File.WriteAllText(blocker, "x");
+                Environment.SetEnvironmentVariable("OPENSMASH_SETTINGS_DIR", Path.Combine(blocker, "sub"));
+                Fighters.ForgetIcons();
+                got = await IconOf(http, "Wolf");
+                Check(got != null && got.SequenceEqual(FakeIcons.Png) && fake.Calls == 6, "fighter icons: a folder that cannot be written, the icon from the memory");
+                // a failed download: nothing kept, none shown
+                Environment.SetEnvironmentVariable("OPENSMASH_SETTINGS_DIR", iconRoot);
+                fake.Status = HttpStatusCode.NotFound;
+                Fighters.ForgetIcons();
+                got = await IconOf(http, "Ike", 3000);
+                Check(got == null && fake.Calls == 7 && !File.Exists(Path.Combine(iconRoot, "fighter-icons", "ike.png")), "fighter icons: a failed download is not kept");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("OPENSMASH_SETTINGS_DIR", settingsWas);
+                Environment.SetEnvironmentVariable(Fighters.CacheVariable, cacheWas);
+                Environment.SetEnvironmentVariable(Fighters.PackVariable, packWas);
+                Fighters.ForgetIcons();
+                try { Directory.Delete(iconRoot, true); } catch { }
+                try { Directory.Delete(iconRoot + "-off", true); } catch { }
+            }
+        }
+        await IconPackChecks.Run(Check);   // (v0.5.5: the fighter icons from one zip, IconPackChecks.cs)
         // ---- the Online rules (OnlineSettings): the same in every launcher
         {
             var v = new Dictionary<string, string> { ["lobby"] = "auto", ["code"] = "old", ["server"] = "my.host:1", ["direct"] = "on" };
@@ -583,6 +845,9 @@ static class Program
             Check(v["code"] == "" && v["server"] == "", "online: back to the official lobby, the code reset");
             OnlineSettings.Choose(v, "offline");
             Check(v["direct"] == "off", "online: offline leaves direct connections as they were");
+            v["code"] = "friends";
+            OnlineSettings.Choose(v, "host", "private");
+            Check(v["code"] == "", "online: hosting does not take the private code as its room name");
             Check(OnlineSettings.Shown("region", "auto") && OnlineSettings.Shown("region", "private") && !OnlineSettings.Shown("region", "auto", true) && !OnlineSettings.Shown("region", "custom")
                   && !OnlineSettings.Shown("code", "auto") && OnlineSettings.Shown("code", "private") && !OnlineSettings.Shown("direct", "auto") && !OnlineSettings.Shown("direct", "private")
                   && OnlineSettings.Shown("direct", "lan") && OnlineSettings.Shown("server", "custom") && !OnlineSettings.Shown("name", "offline"), "online: the rows each choice shows");
@@ -670,6 +935,68 @@ static class Program
         }
         finally { try { Directory.Delete(rroot, true); } catch { } }
 
+        // ---- a crash in a plugin (CrashBlame.cs): the report's first line (runtime/host.c crash_blame), the mod it came from
+        string broot = Path.Combine(Path.GetTempPath(), "os-core-blame-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(broot, "dump", "skyline"));
+        try
+        {
+            File.WriteAllText(Path.Combine(broot, "dump", "skyline", "plugins.json"),
+                "{\"A1\": {\"module\": \"smashline\", \"mod\": \"(standard) libsmashline_plugin.nro\", \"file\": \"x\"},\n" +
+                " \"B2\": {\"module\": \"made_up_moveset\", \"mod\": \"Made-up Moveset (1.0)\", \"file\": \"y\"},\n" +
+                " \"C3\": {\"module\": \"made_up_menu\", \"mod\": \"Made-up Menu\", \"file\": \"z\"}}");
+            string own = "\n*** host exception 0xc0000005 during nnMain: reading address 0 - in plugin made_up_moveset (made_up_moveset+0x12e04)\nmemory at the address:\n";
+            string called = "\n*** host exception 0xc0000005 during nnMain: reading address 0 - in code called from plugin made_up_menu_ (made_up_menu_+0x5b8)\n";
+            string std = "\n*** host exception 0xc0000005 during nnMain: reading address 0 - in plugin smashline (smashline+0x3faf0)\n";
+            string none = "\n*** host exception 0xc0000005 during nnMain: reading address 0x20\nguest backtrace (innermost first):\n  smashline+0x147a8\n";
+            Check(CrashBlame.Plugin(own) is { Module: "made_up_moveset", Own: true }, "crash blame: the plugin of the first line");
+            Check(CrashBlame.Plugin(called) is { Module: "made_up_menu_", Own: false }, "crash blame: code called from a plugin");
+            Check(CrashBlame.Plugin(none) == null && CrashBlame.Plugin("") == null && CrashBlame.Plugin("Why: in plugin x (x+0x1)") == null, "crash blame: none named, a plugin further down not taken");
+            Check(CrashBlame.ModOf(broot, "made_up_moveset") is { Mod: "Made-up Moveset (1.0)", Standard: false }, "crash blame: the mod of a plugin");
+            Check(CrashBlame.ModOf(broot, "made_up_menu_") is { Mod: "Made-up Menu", Standard: false }, "crash blame: a plugin's second copy (a trailing _)");
+            Check(CrashBlame.ModOf(broot, "smashline") is { Standard: true } && CrashBlame.ModOf(broot, "unknown") == null && CrashBlame.ModOf(rroot + "-gone", "smashline") == null, "crash blame: a standard plugin, an unknown one, no record");
+            var h = CrashBlame.HintFor(broot, own);
+            Check(h.Mod == "Made-up Moveset (1.0)" && h.Text.Contains("\"Made-up Moveset (1.0)\"") && h.Text.Contains("turn that mod off"), "crash blame: the suggestion names the mod: " + h.Text);
+            h = CrashBlame.HintFor(broot, std);
+            Check(h.Mod == null && h.Text != null && !h.Text.Contains("turn that mod off"), "crash blame: a standard plugin - no mod to turn off");
+            Check(CrashBlame.HintFor(broot, none) == (null, null), "crash blame: nothing named, nothing said");
+            string old1304 = own.Replace("(made_up_moveset+0x12e04)", "(made_up_moveset+0x12e04), built for game 13.0.4");
+            Check(CrashBlame.Plugin(old1304) is { Module: "made_up_moveset", Own: true } && CrashBlame.OldGame(old1304) && !CrashBlame.OldGame(own), "crash blame: a plugin built for 13.0.4 (SSBU_PLUGIN_VERSION_WARN)");
+            h = CrashBlame.HintFor(broot, old1304);
+            Check(h.Mod == "Made-up Moveset (1.0)" && h.Text.Contains("made for game version 13.0.4"), "crash blame: the suggestion says the plugin's game version: " + h.Text);
+            Check(!CrashBlame.HintFor(broot, own).Text.Contains("13.0.4"), "crash blame: no version said when the line has none");
+            Check(CrashBlame.HintOn(null) && CrashBlame.HintOn("1") && !CrashBlame.HintOn("0") && !CrashBlame.HintOn("Off"), "crash blame: OPENSMASH_CRASH_MOD_HINT");
+            // (a known crash with a plugin loaded, runtime/crash_blame.h known_crash: The CSK Collection's, a standard
+            // plugin - the mod offered is the one that adds characters through it, csk.json)
+            string known = "\n*** host exception 0xc0000005 during nnMain: reading address 0x20 - with plugin the_csk_collection (a known crash with it loaded: main+0x35c2890)\n";
+            string knownCopy = known.Replace("plugin the_csk_collection (", "plugin the_csk_collection_ (");
+            Check(CrashBlame.Plugin(known) is { Module: "the_csk_collection", Own: false, Known: true } && CrashBlame.Plugin(own) is { Known: false }, "crash blame: a known crash's plugin");
+            h = CrashBlame.HintFor(broot, known);
+            Check(h.Mod == null && h.Text != null && h.Text.Contains("the_csk_collection") && h.Text.Contains("new characters"), "crash blame: a known crash, no record of who uses the plugin: " + h.Text);
+            File.WriteAllText(Path.Combine(broot, "dump", "skyline", "plugins.json"),
+                "{\"A1\": {\"module\": \"smashline\", \"mod\": \"(standard) libsmashline_plugin.nro\", \"file\": \"x\"},\n" +
+                " \"B2\": {\"module\": \"made_up_moveset\", \"mod\": \"Made-up Moveset (1.0)\", \"file\": \"y\"},\n" +
+                " \"C3\": {\"module\": \"made_up_menu\", \"mod\": \"Made-up Menu\", \"file\": \"z\"},\n" +
+                " \"D4\": {\"module\": \"the_csk_collection\", \"mod\": \"(standard) libthe_csk_collection.nro\", \"file\": \"w\"},\n" +
+                " \"E5\": {\"module\": \"made_up_fighter\", \"mod\": \"Made-up Fighter\", \"file\": \"v\"}}");
+            string cskJson = Path.Combine(broot, "dump", "skyline", "csk.json");
+            File.WriteAllText(cskJson, "[{\"kind\": \"ui_chara_db\", \"plugin\": \"made_up_fighter\", \"ui_chara_id\": \"0x1\"},\n" +
+                                       " {\"kind\": \"ui_layout_db\", \"plugin\": \"made_up_fighter\", \"ui_layout_id\": \"0x2\"}]");
+            Check(CrashBlame.CskUsers(broot).SequenceEqual(new[] { "Made-up Fighter" }), "crash blame: the mods that add characters through the CSK Collection");
+            h = CrashBlame.HintFor(broot, known);
+            Check(h.Mod == "Made-up Fighter" && h.Text.Contains("\"Made-up Fighter\"") && h.Text.Contains("turn that mod off"), "crash blame: a known crash offers the one mod that uses the plugin: " + h.Text);
+            Check(CrashBlame.HintFor(broot, knownCopy).Mod == "Made-up Fighter", "crash blame: a known crash with a copy of the plugin (a trailing _)");
+            File.WriteAllText(cskJson, "[{\"plugin\": \"made_up_fighter\"}, {\"plugin\": \"made_up_moveset\"}, {\"plugin\": \"smashline\"}]");
+            h = CrashBlame.HintFor(broot, known);
+            Check(h.Mod == null && h.Text.Contains("\"Made-up Fighter\"") && h.Text.Contains("\"Made-up Moveset (1.0)\""), "crash blame: a known crash, several mods use the plugin: named, none offered: " + h.Text);
+            File.WriteAllText(cskJson, "not json");
+            Check(CrashBlame.CskUsers(broot).Count == 0, "crash blame: a broken csk.json");
+            Directory.CreateDirectory(Path.Combine(broot, "reports"));
+            File.WriteAllText(Path.Combine(broot, "reports", "crash_20990101_000000.txt"), own);
+            Check(CrashBlame.Hint(broot, DateTime.UtcNow.AddMinutes(-1)).Mod == "Made-up Moveset (1.0)", "crash blame: the newest crash report after a game");
+            Check(CrashBlame.Hint(broot, DateTime.UtcNow.AddMinutes(1)).Text == null, "crash blame: a report from before the game is not taken");
+        }
+        finally { try { Directory.Delete(broot, true); } catch { } }
+
         // ---- the session's performance summary
         string perf = "{\"schema\":1,\"clean_exit\":true,\"session_s\":300,\"frames\":18000,\"ft_p50\":16.62,\"ft_p99\":21.5,\"stutters\":3," +
                       "\"hist\":{\"<8\":0,\"<12\":1,\">=100\":2},\"rb_rollbacks\":120,\"path\":\"C:/Users/someone\",\"name\":\"someone\"}";
@@ -718,10 +1045,136 @@ static class Program
         Check(lobbyOnly && OnlineCount.Wanted, "online count: OPENSMASH_ONLINE_COUNT=lobby asks the lobby's own page only");
         Check(Array.TrueForAll(ServerRegion.All, r => r.Id == "eu" || r.Id == "na-east" || r.Id == "sa"), "online count: the regions' ids are the table's");
 
+        // how often the accounts service is asked for the home page's numbers (CommunityPoll.cs): 5 minutes by default
+        Check(CommunityPoll.Parse(null) == TimeSpan.FromMinutes(5) && CommunityPoll.Parse("") == TimeSpan.FromMinutes(5)
+              && CommunityPoll.Parse("soon") == TimeSpan.FromMinutes(5) && CommunityPoll.Parse("0") == TimeSpan.FromMinutes(5), "community poll: 300 s unless set");
+        Check(CommunityPoll.Parse("60") == TimeSpan.FromSeconds(60) && CommunityPoll.Parse(" 120 ") == TimeSpan.FromSeconds(120), "community poll: OPENSMASH_COMMUNITY_POLL_S=60 is the old pace");
+        Check(CommunityPoll.Parse("5") == TimeSpan.FromSeconds(30) && CommunityPoll.Parse("99999") == TimeSpan.FromHours(1), "community poll: kept within 30 s..1 h");
+        string pollWas = Environment.GetEnvironmentVariable(CommunityPoll.Variable);
+        Environment.SetEnvironmentVariable(CommunityPoll.Variable, "90");
+        var poll90 = CommunityPoll.Interval;
+        Environment.SetEnvironmentVariable(CommunityPoll.Variable, null);
+        var pollDefault = CommunityPoll.Interval;
+        Environment.SetEnvironmentVariable(CommunityPoll.Variable, pollWas);
+        Check(poll90 == TimeSpan.FromSeconds(90) && pollDefault == TimeSpan.FromSeconds(300), "community poll: read from OPENSMASH_COMMUNITY_POLL_S");
+        var five = TimeSpan.FromMinutes(5);
+        Check(CommunityPoll.Next(five, 0) == five && CommunityPoll.Next(five, 1) == five + TimeSpan.FromSeconds(30)
+              && CommunityPoll.Next(five, 0.5) == five + TimeSpan.FromSeconds(15), "community poll: a random 0..30 s on top");
+        Check(CommunityPoll.Next(TimeSpan.FromSeconds(60), 1) == TimeSpan.FromSeconds(60), "community poll: no random wait at the old pace");
+        bool jitterOk = true;
+        for (int i = 0; i < 200; i++) { var n = CommunityPoll.Next(); if (n < pollDefault || n > pollDefault + CommunityPoll.MaxJitter) jitterOk = false; }
+        Check(jitterOk, "community poll: the next wait within the interval and 30 s more");
+        var t0 = new DateTime(2026, 11, 26, 12, 0, 0, DateTimeKind.Utc);
+        Check(CommunityPoll.Due(DateTime.MinValue, t0, five) && !CommunityPoll.Due(t0, t0.AddSeconds(299), five) && CommunityPoll.Due(t0, t0.AddSeconds(300), five),
+              "community poll: shown again, asked only when the last answer is 5 minutes old (or there is none)");
+        Check(!CommunityPoll.Fresh(DateTime.MinValue, t0, five) && CommunityPoll.Fresh(t0, t0.AddSeconds(200), five) && !CommunityPoll.Fresh(t0, t0.AddSeconds(296), five),
+              "community poll: a page opened again within 5 minutes shows the last answer");
+
+        // the top mastery asked at most every 30 minutes (CommunityPoll.BoardInterval): the service keeps that board an hour
+        Check(CommunityPoll.ParseBoard(null) == TimeSpan.FromMinutes(30) && CommunityPoll.ParseBoard("soon") == TimeSpan.FromMinutes(30)
+              && CommunityPoll.ParseBoard("-5") == TimeSpan.FromMinutes(30), "board poll: 1800 s unless set");
+        Check(CommunityPoll.ParseBoard("0") == TimeSpan.Zero && CommunityPoll.ParseBoard("60") == TimeSpan.FromMinutes(5)
+              && CommunityPoll.ParseBoard("99999") == TimeSpan.FromHours(1) && CommunityPoll.ParseBoard(" 900 ") == TimeSpan.FromMinutes(15),
+              "board poll: OPENSMASH_BOARD_POLL_S=0 is the old way (every poll), else kept within 5 min..1 h");
+        var half = TimeSpan.FromMinutes(30);
+        Check(CommunityPoll.BoardDue(DateTime.MinValue, t0, half) && !CommunityPoll.BoardDue(t0, t0.AddMinutes(5), half)
+              && !CommunityPoll.BoardDue(t0, t0.AddMinutes(25), half) && CommunityPoll.BoardDue(t0, t0.AddSeconds(1797), half)
+              && CommunityPoll.BoardDue(t0, t0.AddMinutes(31), half), "board poll: asked first, then at the poll that lands on 30 minutes");
+        Check(CommunityPoll.BoardDue(t0, t0.AddSeconds(1), TimeSpan.Zero), "board poll: 0 = asked at every poll, as before");
+        // (polls every 300..330 s, as CommunityPoll.Next waits: how many board asks in 6 hours of a shown launcher)
+        int asks = 0, polls = 0; var boardAt = DateTime.MinValue; var pollAt = t0; var rnd = new Random(7);
+        while (pollAt < t0.AddHours(6)) { polls++; if (CommunityPoll.BoardDue(boardAt, pollAt, half)) { asks++; boardAt = pollAt; } pollAt += CommunityPoll.Next(five, rnd.NextDouble()); }
+        Check(polls >= 65 && asks <= 13 && asks >= 10, "board poll: about 2 asks an hour instead of 12 (" + asks + " of " + polls + ")");
+
+        // a lobby ticket given again within 10 minutes, this account's, in the first half of its life (Account.Reusable)
+        Check(Account.ParseTicketReuse(null) == TimeSpan.FromMinutes(10) && Account.ParseTicketReuse("x") == TimeSpan.FromMinutes(10)
+              && Account.ParseTicketReuse("0") == TimeSpan.Zero && Account.ParseTicketReuse("99999") == TimeSpan.FromHours(1), "ticket reuse: 600 s unless set, 0 = never");
+        const string uid = "00000000-0000-4000-8000-000000000001";
+        long issuedAt = new DateTimeOffset(t0).ToUnixTimeSeconds();
+        string tk = uid + "|Alice|" + (issuedAt + 28800) + "|" + issuedAt + "|d=1001." + new string('f', 64);
+        var ten = TimeSpan.FromMinutes(10);
+        Check(OnlinePass.Issued(tk) == issuedAt && OnlinePass.Issued(uid + "|Alice|1800000000." + new string('f', 64)) == 0 && OnlinePass.Issued("garbage") == 0, "ticket issued time");
+        Check(Account.Reusable(tk, uid, t0, t0.AddMinutes(3), ten), "ticket reuse: the one got 3 minutes ago is given again");
+        Check(!Account.Reusable(tk, uid, t0, t0.AddMinutes(10), ten) && !Account.Reusable(tk, uid, t0, t0.AddMinutes(3), TimeSpan.Zero),
+              "ticket reuse: not after 10 minutes, never with OPENSMASH_TICKET_REUSE_S=0");
+        Check(!Account.Reusable(tk, "00000000-0000-4000-8000-000000000002", t0, t0.AddMinutes(1), ten) && !Account.Reusable(tk, null, t0, t0.AddMinutes(1), ten),
+              "ticket reuse: never another account's");
+        Check(!Account.Reusable(tk, uid, t0.AddHours(4), t0.AddHours(4).AddMinutes(1), ten), "ticket reuse: never one past half its life (the game's renewal gets a new one)");
+        Check(!Account.Reusable(uid + "|Alice|" + (issuedAt + 28800) + "." + new string('f', 64), uid, t0, t0.AddMinutes(1), ten), "ticket reuse: never a ticket without its issued time");
+        Check(!Account.Reusable(tk, uid, t0, t0.AddMinutes(-1), ten), "ticket reuse: not when the clock went back");
+
+        // play.log sent at most 256 KB, its start and its end (CrashReport.LogPart)
+        Check(CrashReport.ParseLogLimit(null) == 256 * 1024 && CrashReport.ParseLogLimit("x") == 256 * 1024 && CrashReport.ParseLogLimit("0") == 0
+              && CrashReport.ParseLogLimit("off") == 0 && CrashReport.ParseLogLimit("8") == 64 * 1024 && CrashReport.ParseLogLimit("4096") == CrashReport.MaxLog,
+              "crash log: 256 KB unless set, 0/off = the old last 1 MB");
+        string logDir = Path.Combine(Path.GetTempPath(), "os_crashlog_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(logDir);
+        try
+        {
+            string bigLog = Path.Combine(logDir, "play.log");
+            var sb = new StringBuilder("[gpu] Vulkan device: Made Up GPU 9000\n");
+            for (int i = 0; sb.Length < 2 * 1024 * 1024; i++) sb.Append("[frame] line ").Append(i).Append(" of a long session\n");
+            sb.Append("[end] the last line\n");
+            File.WriteAllText(bigLog, sb.ToString());
+            string part = CrashReport.LogPart(bigLog, CrashReport.ParseLogLimit(null));
+            int partBytes = Encoding.UTF8.GetByteCount(part);
+            Check(partBytes <= 256 * 1024 && partBytes > 250 * 1024 && part.StartsWith("[gpu] Vulkan device: Made Up GPU 9000\n") && part.EndsWith("[end] the last line\n")
+                  && part.Contains(" bytes omitted ..."), "crash log: a 2 MB log sent as its start and end, 256 KB (" + partBytes + ")");
+            string old = CrashReport.LogPart(bigLog, 0);
+            Check(old == CrashReport.Tail(bigLog, CrashReport.MaxLog) && Encoding.UTF8.GetByteCount(old) == CrashReport.MaxLog, "crash log: 0 = its last 1 MB, as before");
+            string smallLog = Path.Combine(logDir, "small.log");
+            File.WriteAllText(smallLog, "[gpu] x\nshort\n");
+            Check(CrashReport.LogPart(smallLog, 256 * 1024) == "[gpu] x\nshort\n", "crash log: a short one sent whole");
+        }
+        finally { try { Directory.Delete(logDir, true); } catch { } }
+
+        ExitCodeChecks();
         FileChecks();
+        BuildCommitChecks();
+        CompleteSaveChecks.Run(Check);   // (0.6.0: the complete save, CompleteSaveChecks.cs)
+        HdrQueueChecks.Run(Check);   // (0.6.0: the HDR card's Quickplay line, HdrQueueChecks.cs)
+
+        // (OPENSMASH_RESUME_AFTER_SWAP) a launcher started by the one it replaced in the middle of an Update goes on with it,
+        // the boot prompt on or off (stale_game 75F96337: "Don't show this again" left the sources at the old release)
+        Check(Updater.ResumeUpdate(true, true, false, ""), "resume after swap: on with the prompt off");
+        Check(Updater.ResumeUpdate(false, true, true, "") && Updater.ResumeUpdate(false, false, true, ""), "resume after swap: the prompt on, as before");
+        Check(!Updater.ResumeUpdate(false, true, false, ""), "resume after swap: no swap, prompt off: nothing");
+        Check(!Updater.ResumeUpdate(true, false, false, ""), "resume after swap: not a release copy: nothing");
+        Check(!Updater.ResumeUpdate(true, true, false, "0"), "resume after swap: 0 = the prompt decides, as before");
+        // (OPENSMASH_BUILD_STOPS_SHADERS) the launcher's game build stops its own Prepare Shaders first
+        Check(Updater.BuildStopsShaders("") && Updater.BuildStopsShaders("1"), "build stops shaders: on by default");
+        Check(!Updater.BuildStopsShaders("0") && !Updater.BuildStopsShaders(" 0 "), "build stops shaders: 0 = not, as before");
+
+        // ---- Host / Join: a code copied out of a chat (made-up letters, no one's address)
+        Check(PrivatePlay.CleanCode(" abcde-\r\n\x00A0fgh\x200Bjk") == "ABCDE-FGHJK", "room code: spaces, line breaks and invisible characters dropped");
+        Check(PrivatePlay.CleanCode(null) == "", "room code: nothing pasted");
 
         Console.WriteLine($"{passed} passed, {failed} failed");
         return failed == 0 ? 0 : 1;
+    }
+
+    /// <summary>a fighter's icon as a launcher gets it: asked, and asked again once `changed` says it is there</summary>
+    static async Task<byte[]> IconOf(HttpClient http, string fighter, int waitMs = 10000)
+    {
+        var there = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        byte[] b = Fighters.Icon(http, fighter, () => there.TrySetResult(true));
+        if (b != null) return b;
+        await Task.WhenAny(there.Task, Task.Delay(waitMs));
+        return Fighters.Icon(http, fighter);
+    }
+
+    /// <summary>ssbuarena.com's icons without the network: the same made-up PNG for every address, the requests counted</summary>
+    sealed class FakeIcons : HttpMessageHandler
+    {
+        public static readonly byte[] Png = { 0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, (byte)'I', (byte)'H', (byte)'D', (byte)'R' };
+        public int Calls;
+        public HttpStatusCode Status = HttpStatusCode.OK;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Calls);
+            return Task.FromResult(new HttpResponseMessage(Status) { Content = new ByteArrayContent(Png) });
+        }
     }
 
     static byte[] Zip(params (string name, string text)[] files)
