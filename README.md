@@ -1,6 +1,6 @@
 # OpenSmash-Ultimate, fork for program-driven fights
 
-> **This is a fork** of [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate). It follows upstream `main` (last merge: **v0.6.1**) and adds a handful of switches to the runtime, all off by default. Installing, building, playing and going online are upstream's work and are described in their README, kept unchanged [below](#opensmash-ultimate).
+> **This is a fork** of [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate). It follows upstream `main` (last merge: **v0.6.2**) and adds a handful of switches to the runtime, all off by default. Installing, building, playing and going online are upstream's work and are described in their README, kept unchanged [below](#opensmash-ultimate).
 >
 > Like upstream, **this repository does not contain the game**: no game files, keys, firmware or saves.
 

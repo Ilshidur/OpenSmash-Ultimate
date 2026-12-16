@@ -1,7 +1,8 @@
-"""The opponent-quit notice (runtime/quit_notice.h's rules; runtime/hle_rb_core.c quit_watch): after a 1-on-1 rollback
+"""The opponent-quit notice (runtime/quit_notice.h's rules and hle_rb_core.c's QUIT_NOTICE_062 block; runtime/hle_rb_core.c quit_watch): after a 1-on-1 rollback
 fight that ended normally, the other game silent for a few seconds, its silence begun at or soon after the end, gets a
 message; a game gone before the end, or still heard after the window, gets none. SSBU_QUIT_NOTICE=0 arms nothing. The
-header is built alone with clang (clang-cl on Windows); the wiring is read as text."""
+header is built alone with clang (clang-cl on Windows), with the 0.6.2 rules taken from hle_rb_core.c (kept out of the
+header so an update compiles only the changed runtime files); the wiring is read as text."""
 from pathlib import Path
 import os
 import shutil
@@ -21,6 +22,7 @@ else:
 
 SOURCE = r'''#include <stdio.h>
 #include "quit_notice.h"
+@@QUIT_NOTICE_062@@
 #define CHECK(x) do { if (!(x)) { printf("failed: %s (line %d)\n", #x, __LINE__); return 1; } } while (0)
 #define STEPL(last, now, link) quit_notice_step(end, last, now, 3000, 20000, 10000, 60000, link)
 #define STEP(last, now) STEPL(last, now, 300)
@@ -102,6 +104,25 @@ int main(void) {
     CHECK(quit_notice_hold(end - 100, end, 0, -0x3dd, 1, 300) == 0);       /* (before the fight's end) */
     CHECK(quit_notice_hold(end + 20100, end, 0, -0x3dd, 1, 300) == 0);     /* (past the window) */
     CHECK(quit_notice_hold(end + 19000, end, 0, -0x3e1, 1, 300) == 1);
+    /* (0.6.2) armed only for a Quickplay 1-on-1: not a Battle Arena's (20), not a Local Wireless room's */
+    CHECK(quit_notice_armed_for(14, 0) == 1);
+    CHECK(quit_notice_armed_for(20, 0) == 0);
+    CHECK(quit_notice_armed_for(14, 1) == 0);
+    CHECK(quit_notice_armed_for(1, 1) == 0);
+    /* (0.6.2) the game's own netcode: the silence must begin within 5 s (a 0.6.0 Quickplay log: begun 11.5 s after the end,
+     * the other game up, "Opponent disconnected" shown): nothing then; a game closed at the last KO still shown */
+    CHECK(quit_notice_step(end, end + 11500, end + 14700, 3000, QUIT_NOTICE_LATE_GN_MS, 1500, 60000, 235) == QUIT_NOTICE_STOP);
+    CHECK(quit_notice_step(end, end + 400, end + 3400, 3000, QUIT_NOTICE_LATE_GN_MS, 1500, 60000, 235) == QUIT_NOTICE_SHOW);
+    /* (0.6.2) a Battle Arena's session-end error (-984, 0.5 s after the fight's normal end in the 0.6.0 logs): dropped only
+     * then - that caller, that code, within 10 s, this game's own link alive, after such an end */
+    CHECK(quit_notice_room_end_drop(end + 500, end, -0x3d8, 1, 125) == 1);
+    CHECK(quit_notice_room_end_drop(end + 500, 0, -0x3d8, 1, 125) == 0);       /* (no Battle Arena fight ended: as before) */
+    CHECK(quit_notice_room_end_drop(end + 500, end, -0x3d8, 0, 125) == 0);     /* (another caller) */
+    CHECK(quit_notice_room_end_drop(end + 500, end, -0x3dd, 1, 125) == 0);     /* (another code) */
+    CHECK(quit_notice_room_end_drop(end + 10100, end, -0x3d8, 1, 125) == 0);   /* (too late: a real loss later in the arena) */
+    CHECK(quit_notice_room_end_drop(end - 100, end, -0x3d8, 1, 125) == 0);     /* (before the end: mid-fight) */
+    CHECK(quit_notice_room_end_drop(end + 500, end, -0x3d8, 1, 2600) == 0);    /* (this game's own link in doubt: a real error) */
+    CHECK(quit_notice_room_end_drop(end + 500, end, -0x3d8, 1, -1) == 0);
     puts("ok");
     return 0;
 }
@@ -112,12 +133,19 @@ def read(rel):
     return (ROOT / rel).read_text(encoding='utf-8-sig')
 
 
+def block_062():
+    """hle_rb_core.c's 0.6.2 rules (armed_for, LATE_GN, room_end_drop), between its QUIT_NOTICE_062 markers."""
+    core = read('runtime/hle_rb_core.c')
+    a = core.index('/* QUIT_NOTICE_062 begin')
+    return core[a:core.index('/* QUIT_NOTICE_062 end */', a)]
+
+
 @unittest.skipUnless(HAVE_CLANG, 'needs clang-cl on Windows (deps\\llvm, or Visual Studio\'s C++ Clang tools), or clang')
 class QuitNoticeRules(unittest.TestCase):
     def test_rules(self):
         with tempfile.TemporaryDirectory(prefix='quitnotice ') as tmp:
             src = os.path.join(tmp, 'quitnotice.c')
-            Path(src).write_text(SOURCE)
+            Path(src).write_text(SOURCE.replace('@@QUIT_NOTICE_062@@', block_062()))
             if os.name == 'nt':
                 exe = os.path.join(tmp, 'quitnotice.exe')
                 cmd = [cc.CLANG, '/nologo', *cc.LINK_FLAGS, '/I', str(ROOT / 'runtime'), src, '/Fe' + exe, '/Fo' + tmp + os.sep,
@@ -134,6 +162,15 @@ class QuitNoticeRules(unittest.TestCase):
 class QuitNoticeWiring(unittest.TestCase):
     def test_text_only_opponent_disconnected(self):
         self.assertIn('#define QUIT_NOTICE_TEXT "Opponent disconnected"\n', read('runtime/quit_notice.h'))
+
+    def test_062_rules_after_the_header(self):
+        """(0.6.2) The 0.6.2 rules sit in hle_rb_core.c right after the header (none of them in it: no runtime header changed)."""
+        core = read('runtime/hle_rb_core.c')
+        self.assertLess(core.index('#include "quit_notice.h"'), core.index('/* QUIT_NOTICE_062 begin'))
+        b = block_062()
+        for name in ('static int quit_notice_armed_for(', '#define QUIT_NOTICE_LATE_GN_MS', 'static int quit_notice_room_end_drop('):
+            self.assertIn(name, b)
+            self.assertNotIn(name, read('runtime/quit_notice.h'))
 
     def test_error_hook_narrow(self):
         """SSBU_QUIT_NOERR: the error queue hook drops only calls from the fight netcode's end, after the notice; else the original."""
@@ -179,6 +216,43 @@ class QuitNoticeWiring(unittest.TestCase):
         forget = core[core.index('static void online_forget(const char *why) {'):]
         forget = forget[:forget.index('\n}\n')]
         self.assertIn('InterlockedIncrement(&quit_gen);', forget)
+
+    def test_rooms_not_watched(self):
+        """(0.6.2) No watch in a Battle Arena or a Local Wireless room (both games fall silent after every normal end); a
+        Battle Arena 1-on-1's end noted for its session-end error; SSBU_QUIT_NOTICE_ROOMS=1 as before."""
+        core = read('runtime/hle_rb_core.c')
+        body = core[core.index('static void quit_watch_arm(void) {'):]
+        body = body[:body.index('\n}\n')]
+        self.assertIn('quit_notice_armed_for(online_hdr[0], online_lw)', body)
+        self.assertIn('getenv("SSBU_QUIT_NOTICE_ROOMS")', body)
+        self.assertLess(body.index('quit_notice_armed_for('), body.index('CreateThread(NULL, 0, quit_watch,'))
+        self.assertIn('quit_room_end_ms = now_ms();', body)
+        gn = core[core.index('static void quit_watch_arm_gn(void) {'):]
+        gn = gn[:gn.index('\n}\n')]
+        self.assertIn('quit_notice_armed_for(mode, 0)', gn)
+        self.assertIn('quit_late_ms = QUIT_NOTICE_LATE_GN_MS', gn)
+        self.assertLess(gn.index('quit_notice_armed_for('), gn.index('CreateThread(NULL, 0, quit_watch,'))
+        hook = core[core.index('static void quit_errq_hook(Cpu *c) {'):]
+        hook = hook[:hook.index('\n}\n')]
+        self.assertIn('if (lr == QUIT_ARENA_STATION_LEFT) {', hook)
+        self.assertIn('quit_notice_room_end_drop(now, end, code, 1, link)', hook)
+        self.assertIn('getenv("SSBU_ARENA_END_NOERR")', hook)
+        self.assertIn('#define QUIT_ARENA_STATION_LEFT 0x71016b3d18ull', core)
+        forget = core[core.index('static void online_forget(const char *why) {'):]
+        forget = forget[:forget.index('\n}\n')]
+        self.assertIn('quit_room_end_ms = 0;', forget)
+
+    def test_record_hook_named_for_the_watchdog(self):
+        """(0.6.2) The match set-up's record hook names each wait for a freeze report (watchdog_note)."""
+        core = read('runtime/hle_rb_core.c')
+        rb = core[core.index('static void record_before(Cpu *c, const u64 args[8], void *ctx) {'):]
+        rb = rb[:rb.index('\n}\n')]
+        self.assertIn('record_before_steps(c);', rb)
+        self.assertTrue(rb.rstrip().endswith('watchdog_note(NULL);'))
+        self.assertIn('watchdog_note("rollback: record_before -> online_setup', core)
+        wd = read('runtime/debug_watchdog.c')
+        self.assertIn('void watchdog_note(const char *what) {', wd)
+        self.assertIn("The game's thread, as the runtime names it:", wd)
 
     def test_heard_from_every_arrival(self):
         net = read('runtime/hle_net.c')

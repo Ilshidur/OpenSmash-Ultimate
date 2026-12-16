@@ -1318,6 +1318,7 @@ namespace OpenSmash.Launcher
                 else await RefreshInstallerWithoutShortUnpackAsync(script, installer);
                 var result = await Task.Run(() => RunPowerShellUpdate(script));
                 output = result.Output;
+                SaveUpdateOutput(_repo, result.Code, output);   // (0.6.2, A014D85F: "OPEN THE LOG" had nothing of this)
                 launcherSwapped = output.Contains("The launcher was updated too");   // (the installer put the latest release's OpenSmash.exe here)
                 if (result.Code != 0) throw new InvalidOperationException(UiLocale.Text("The updater stopped (exit ") + result.Code + ").");
                 else await RunPythonStepAsync("UPDATING PYTHON PACKAGES");   // (an update can need a new package)
@@ -1413,6 +1414,10 @@ namespace OpenSmash.Launcher
                 _updateState = "error";
                 _updateMessage = UiLocale.Text("Update failed: ") + ShortError(why);
                 _updateDetail = _reportLine;
+                // (0.6.2) Smart App Control in the output (4551, 0xC0E90002): how to turn it off; and where the whole log is
+                if (OpenSmash.Core.SmartAppControl.Mentions(output) || (whyEx != null && OpenSmash.Core.SmartAppControl.Blocked(whyEx)))
+                    why += "\n\n" + UiLocale.Text(OpenSmash.Core.SmartAppControl.Advice);
+                why += UpdateLogLine();
                 if (!quiet) UiLocale.Message(UiLocale.Text("The update or rebuild could not be completed.\n\n") + why + ReportSuffix(), "OpenSmash");
             }
             else
@@ -1442,6 +1447,17 @@ namespace OpenSmash.Launcher
             Invalidate();
         }
 
+        /// <summary>(0.6.2) "Full log: <path>" for an update's error: the installer's transcript (install.log, every mode
+        /// of tools\install_opensmash.ps1 writes it) and the launcher's own update log, as full paths, those that exist</summary>
+        string UpdateLogLine() => UpdateLogLine(_repo);
+
+        internal static string UpdateLogLine(string repo)
+        {
+            var logs = new[] { Path.Combine(repo, "install.log"), Path.Combine(repo, "build", "launcher_update.log") }
+                .Where(File.Exists).Select(Path.GetFullPath).ToList();
+            return logs.Count == 0 ? "" : "\n\n" + UiLocale.Text("Full log: ") + string.Join("\n", logs);
+        }
+
         // A copy from before WindowSmash became OpenSmash-Ultimate (2026-10-26) has an installer without -UpdateOnly, which
         // PowerShell refuses before it runs a line ("The updater stopped (exit 1)", #418). Its installer is replaced first by
         // the one of the commit the update goes to; that one then updates the rest of the folder as for any other copy (the
@@ -1457,7 +1473,7 @@ namespace OpenSmash.Launcher
         // to 0.5.9's) and the one this launcher needs before it lets it run an update: 1 = the update leaves tests\ out.
         // A fix to how the installer updates a copy raises both: the launcher then replaces an older one first, as for
         // 0.5.7's, since a fix made in the installer otherwise only counts from the update after the one it came with.
-        internal const int MinInstallerRevision = 1;
+        internal const int MinInstallerRevision = 2;   // (0.6.2: 2 = bootstrap.ps1 left out, optional files warn, a stale update.lock)
 
         internal static int InstallerRevision(string text)
         {
@@ -1513,6 +1529,24 @@ namespace OpenSmash.Launcher
             string tmp = script + ".new";
             await File.WriteAllBytesAsync(tmp, body);
             File.Move(tmp, script, true);
+        }
+
+        /// <summary>(0.6.2, A014D85F) The updater's whole output, kept in build\logs\source_update.log (the report sends
+        /// it; "OPEN THE LOG" opens it): "The updater stopped (exit 1)" came with build\launcher_update.log alone, which
+        /// holds the update check's lines and not the updater's error. Never a reason to stop.</summary>
+        internal static string UpdateOutputLog(string root) => Path.Combine(root, "build", "logs", "source_update.log");
+
+        internal static void SaveUpdateOutput(string root, int code, string output)
+        {
+            try
+            {
+                string path = UpdateOutputLog(root);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, "# tools\\install_opensmash.ps1 -UpdateOnly, " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
+                                        ", exit " + code + "\r\n" + (output ?? ""));
+                OpenSmash.Core.Updater.Log(root, "updater exit " + code + ": its output is in " + path);
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
         }
 
         static (int Code, string Output) RunPowerShellUpdate(string script, string only = "-UpdateOnly", Action<string>? onLine = null,
@@ -3575,9 +3609,11 @@ namespace OpenSmash.Launcher
             new("arcropolis", "ARCropolis", "Raytwo/ARCropolis", "4.1.1",
                 "https://github.com/Raytwo/ARCropolis/releases/download/v4.1.1/release.zip",
                 "08b98371f069bc54a326660bc828288c05dd9a4ac0e3c7c00aca557796e032c6", 16L << 20),
-            new("smashline", "Smashline", "HDR-Development/smashline", "1.6.8",
-                "https://github.com/HDR-Development/smashline/releases/download/v1.6.8/libsmashline_plugin.nro",
-                "a83636e565be0729271aa7c21817da9aa3b8b3e9b3abed7499c1eeae4cb57d5c", 8L << 20),
+            // (0.6.2: 2.0.0, tools/std_plugins.py's: a mod page's "install Smashline" put 1.6.8 over it, and HDR's plugin,
+            // built for 2.0, stopped the game - "plugin probe failed code 3", Discord 15/12)
+            new("smashline", "Smashline", "HDR-Development/smashline", "2.0.0",
+                "https://github.com/HDR-Development/smashline/releases/download/v2.0.0/libsmashline_plugin.nro",
+                "d57a437000d13a85192b79941880b4e3b671d0e4a0291951d426f0f6773e6b92", 8L << 20),
             new("nro_hook", "NRO Hook", "ultimate-research/nro-hook-plugin", "0.4.0",
                 "https://github.com/ultimate-research/nro-hook-plugin/releases/download/v0.4.0/libnro_hook.nro",
                 "ca7aec03aee49fea539dcb92569fea5bc5389f77377ba2a30e4d0b7ebd0255e6", 8L << 20),
@@ -4272,6 +4308,7 @@ namespace OpenSmash.Launcher
             // so one waiting, to be refreshed or not linked in yet is not (needs_build_vanilla).
             bool vanilla = _launchMode == "vanilla";
             await RefreshMods();
+            if (_hdrLaunch && _hdrPluginsChecked) return "play";   // (HdrPluginsReadyAsync checked HDR's and built them)
             var waiting = vanilla || _hdrLaunch ? new List<string>() : _mods.Where(m => m.Enabled && m.Code == "waiting")   // (HDR: the user's mods aren't loaded)
                 .Select(m => string.IsNullOrEmpty(m.Title) ? m.Name : m.Title)
                 .Distinct()
@@ -4320,6 +4357,8 @@ namespace OpenSmash.Launcher
                     parts.Add("A mod hooks the middle of a function. The game has to be updated once so that hook can run.");
                 else if (reason.StartsWith("the plugin "))
                     parts.Add(reason.Substring("the plugin ".Length).Replace(" isn't in the game", "") + UiLocale.Text(" was added. The game has to be updated once so that plugin can run."));
+                else if (reason.Contains("an older release"))
+                    parts.Add("Smashline (a community plugin) is an older release than OpenSmash's. HDR and new movesets need the current one: UPDATE PLUGINS fetches it and builds it in.");
                 else if (reason.Contains("isn't in the game") || reason.Contains("isn't fetched"))
                     parts.Add("A community plugin the mods rely on isn't in the game yet.");
                 else if (reason.Contains("patches.txt"))
@@ -4571,6 +4610,7 @@ namespace OpenSmash.Launcher
             // (the HDR card's start: ARCropolis' HDR workspace made active; every other start: the workspace from before HDR's
             // back first, so nothing of HDR is in it - LauncherForm.Hdr.cs. Before the plugin check, which reads what's on)
             if (!await (_hdrLaunch ? HdrEnterAsync() : HdrLeaveAsync())) return;
+            if (_hdrLaunch && !await HdrPluginsReadyAsync()) return;   // (0.6.2: HDR's plugins checked and updated first)
             string unbuilt = await UnbuiltPluginChoice();
             if (unbuilt == "cancel") return;
             if (unbuilt == "build")
@@ -4623,6 +4663,10 @@ namespace OpenSmash.Launcher
             {
                 string log = Path.Combine(_buildDir, "play.log");
                 string why = File.Exists(log) ? Tail(File.ReadAllText(log)) : "The game exited before its window opened.";
+                int? startExit = null;
+                try { startExit = _gameProcess.ExitCode; } catch (InvalidOperationException) { }
+                // (0.6.2, U1: 0xC0E90002 - Smart App Control stopped it in the loader, play.log empty: say how to turn it off)
+                if (OpenSmash.Core.SmartAppControl.BlockedExit(startExit)) why = UiLocale.Text(OpenSmash.Core.SmartAppControl.Advice);
                 UiLocale.Message(UiLocale.Text("The game stopped as it was starting.\n\n") + why + ReportGameStart(_gameProcess), "OpenSmash");
                 return;
             }
@@ -4743,7 +4787,11 @@ namespace OpenSmash.Launcher
                 await Task.Run(EnsureOnlineFiles);
                 // Same start as Play SSBU.bat: build\ssbu.exe dump\modules --status 30 --online
                 string? pass = await AccountPassForGame();   // (v0.5.0: the lobby ticket, LauncherForm.Account.cs)
-                _gameProcess = GameFolder.StartGame(_repo, pass, _privatePlay);
+                // (0.6.2) PLAY HDR asks for netplay version 2 whatever the settings or the user's environment say: HDR's queue
+                // (hdr1/2/3) is a version 2 one, and a version 3 game met nobody there (Discord 15/12, E5; tools/hdr_queue.py
+                // protocol_enter writes online_protocol.txt for the game's own menu too)
+                var env = _hdrLaunch && _privatePlay == null ? new Dictionary<string, string> { ["SSBU_NET_PROTOCOL"] = "2" } : _privatePlay;
+                _gameProcess = GameFolder.StartGame(_repo, pass, env);
                 AccountWatchGame(_gameProcess);
                 _gameLaunched = true;
                 if (_gameProcess != null)
@@ -4764,7 +4812,8 @@ namespace OpenSmash.Launcher
             }
             catch (Exception ex)
             {
-                UiLocale.Message(UiLocale.Text("Could not start the game.\n\n") + ex.Message, "OpenSmash-Ultimate");
+                UiLocale.Message(UiLocale.Text("Could not start the game.\n\n") + ex.Message
+                    + (OpenSmash.Core.SmartAppControl.Blocked(ex) ? "\n\n" + UiLocale.Text(OpenSmash.Core.SmartAppControl.Advice) : ""), "OpenSmash-Ultimate");
             }
             finally
             {
