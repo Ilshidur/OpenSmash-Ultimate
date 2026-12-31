@@ -41,6 +41,8 @@ Checked on our runs: recorded fights replayed after `loadbase`, one after the ot
 
 Build exactly as upstream does ([setup guide](docs/BUILDING.md)). The fork differs from upstream `main` by seven files under `runtime/` and by this README; `git diff <upstream commit> main -- runtime` shows all of it. It is kept up to date by merging upstream `main` from time to time; the places that usually conflict are `runtime/hle_rb_state.c` and `runtime/hle_pad.c`.
 
+One setting differs from upstream's default build. Since v0.6.5 upstream compiles the game with store marks (`SSBU_STORE_MARKS`, on by default: every store of the game's code notes the memory it writes, for the rollback). With them, a native mod of ours that hooks a per-frame function of the game and calls game functions from it stopped the game before the first fight, on a mark written outside guest memory. The runs this fork is for are built with `SSBU_STORE_MARKS=0`, set for the build and for every later link; a native mod makes the runtime give the marks up anyway.
+
 Tested on Windows only. These switches are not supported by the upstream project: please do not report problems with them there.
 
 License: GPL-3.0-or-later, as upstream.
