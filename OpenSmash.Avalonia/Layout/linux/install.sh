@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OpenSmash on Linux in one go: it gets the newest OpenSmash, installs what the build needs
 # from your distribution (sudo asks for your password), finds your game files, and builds the
-# game (an hour to a few, the first time). Run it from a terminal in this folder:
+# game (about 12 minutes on a PC with 4 cores, the first time). Run it from a terminal in this folder:
 #
 #   bash tools/linux/install.sh
 #
@@ -21,11 +21,30 @@
         done
         return 1
     }
+
+    # (the launcher's check of the game files, which comes before the set-up: only the Python that this will use. Nothing is
+    # installed, and none is named where a container not made yet will have its own. OpenSmash.Avalonia/Core/GameFileCheck.cs)
+    if [ -n "${OPENSMASH_FIND_PYTHON:-}" ]; then
+        [ -f tools/linux/container.sh ] && . tools/linux/container.sh && container_waits "$PWD" && exit 1
+        py=$(find_python) || exit 1
+        echo "PYTHON $(command -v "$py")"
+        exit 0
+    fi
+
+    # An image-based system (Fedora Atomic, Universal Blue, SteamOS): in a container of its own, which it asks about first
+    if [ -f tools/linux/container.sh ]; then
+        . tools/linux/container.sh
+        container_setup "$PWD" "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
+    fi
+
     py=$(find_python)
     if [ -z "$py" ]; then
         echo "Setting up OpenSmash needs Python 3.10 or newer: installing it (sudo asks for your password)."
         if [ -e /run/ostree-booted ] && command -v rpm-ostree >/dev/null 2>&1; then   # (an image-based system)
-            sudo rpm-ostree install --idempotent --allow-inactive --apply-live python3
+            case " $* " in
+                *" --host-packages "*) sudo rpm-ostree install --idempotent --allow-inactive --apply-live python3;;
+                *) echo "Not added: this system comes as an image. Leave out --no-packages and SSBU_CONTAINER=0 to set OpenSmash up in a container.";;
+            esac
         elif command -v apt-get >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y python3 python3-venv
         elif command -v dnf >/dev/null 2>&1; then
@@ -37,6 +56,8 @@
         fi
         py=$(find_python) || { echo "Install Python 3.10 or newer, then run this again."; exit 1; }
     fi
+    export SSBU_INSTALL_SH=1   # (install_linux.py: the container was asked about)
+    if [ "${SSBU_INSTALL_LOG:-}" = 0 ]; then "$py" -u tools/linux/install_linux.py "$@"; exit $?; fi   # (started by one that writes the log)
     "$py" -u tools/linux/install_linux.py "$@" 2>&1 | tee -a install.log
     exit "${PIPESTATUS[0]}"
 }

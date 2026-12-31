@@ -5,8 +5,9 @@
 The same recompiled game as the Windows build, as a native x86-64 Linux program. It is
 **experimental**.
 
-- The renderer is still the Direct3D 11 one, running on Vulkan through **DXVK**.
-- Shaders are compiled by **vkd3d-shader** when they aren't already in the shader cache. The
+- The game draws with its own **Vulkan** renderer, as on Windows. When Vulkan can't start, or `renderer = direct3d11` says
+  so, the Direct3D 11 renderer draws, running on Vulkan through **DXVK**.
+- DXVK's shaders are compiled by **vkd3d-shader** when they aren't already in the shader cache. The
   cache from the Windows build comes with this folder.
 - The window, controllers and sound use **SDL2**.
 
@@ -62,7 +63,7 @@ launcher is a small server on your own computer (`tools/weblauncher/launcher.py`
 library only, reachable from this computer alone and only with the key it opens the page with).
 
 To start it, double-click **`OpenSmash Launcher`** in the OpenSmash folder. On KDE (SteamOS's and
-Bazzite's Desktop Mode) choose *Continue* when it asks. On GNOME, right-click it and choose *Allow
+Bazzite's Desktop Mode) choose *Launch* when it asks what to do with the file. On GNOME, right-click it and choose *Allow
 Launching*. You can also run `bash opensmash-launcher.sh`. It needs Python 3.10 or newer, which
 almost every distribution has. The first start adds **OpenSmash Launcher** to your applications menu.
 The window is a Chrome, Chromium, Brave or Edge app window if one is installed (from the distribution
@@ -82,24 +83,46 @@ The setup installs the build's packages with `sudo`. With no terminal, `sudo` as
 in a dialog (`tools/linux/askpass.sh`: zenity, kdialog or ssh-askpass). The notes in
 [Installing on Linux](#installing-on-linux) apply as they are:
 
-- **Steam Deck (SteamOS):** run `sudo steamos-readonly disable` (and `passwd`, if the `deck` user
-  has no password) in Konsole first.
-- **Bazzite** and other image-based systems: the packages may only arrive after a restart. The log
-  says so. Restart, then press *Set up and build* again. See [Image-based systems](#image-based-systems)
-  if rpm-ostree cannot add them at all.
+- **Steam Deck (SteamOS), Bazzite, Bluefin, Aurora, Silverblue, Kinoite:** OpenSmash downloads a build kit of its own (54 MB)
+  and adds nothing to the system: no packages, no password, no terminal. So does any other system whose own folders are
+  read-only. See [Image-based systems](#image-based-systems).
 
-Run the setup in Desktop Mode. A password dialog may not show in Game Mode.
+Run the first setup in Desktop Mode: on a system that asks for your password, the dialog may not show in Game Mode.
 
 ### Image-based systems
 
-On Fedora's image-based systems (Silverblue, Kinoite, Bazzite, Bluefin, Aurora and the like) the setup
-adds its packages with `rpm-ostree`. Some images leave out packages that the build's packages need: on
-Bazzite with Fedora 45, `SDL2-devel` comes from `sdl2-compat-devel`, which needs `mesa-libGLU-devel`,
-and Bazzite's own mesa means Fedora's is "filtered out by exclude filtering" (#464). rpm-ostree then
-says it "could not depsolve", and no restart or retry changes that. Set up and build inside a Fedora
-container where `dnf` works (a `toolbox` or `distrobox` of the same Fedora version), and start the game
-from that container too, since the game's libraries are the container's. This route is reported by
-players; it has not been checked by us yet.
+Some systems come as one image: Fedora Silverblue and Kinoite, Universal Blue's (Bazzite, Bluefin, Aurora) and
+SteamOS. Do not add OpenSmash's packages to the image. Packages layered with `rpm-ostree` can hold back or break the
+system's updates, and some can't be added at all (Bazzite: `SDL2-devel`, #464, #666). What `pacman` adds to SteamOS
+is gone after its next update. These systems come with a tool for this: **Toolbx** (`toolbox`) on Fedora's own,
+**distrobox** on Universal Blue's and SteamOS. OpenSmash uses its build kit (1 below); without it, it is built in such a container and runs from it. The
+container sees your home folder, the screen, the sound, the graphics card and the game pads.
+
+Run the installer in a terminal, on the system itself:
+
+```bash
+bash install-opensmash.sh
+```
+
+1. If what the build needs is there already, it goes on without a container.
+   So it does with the build kit: compiler, headers and libraries in one file, unpacked to `deps/linux-kit/`, with
+   nothing added to the system. The installer downloads it by itself from OpenSmash's GitHub releases
+   (`linux-kit-test1`) and checks its SHA-256, the one in `tools/linux/kit.py`. `SSBU_KIT_FILE=<path>` names a copy
+   already on the PC instead (`tools/linux/make_kit.py` makes one). `SSBU_KIT=0` leaves it
+   out. `deps/linux-kit/KIT.txt` lists its parts with their versions, licences and sources.
+2. Otherwise it says what it would make (a container named `opensmash`: Fedora of your version, or Arch on SteamOS;
+   about 500 MB to download, then its packages, about 4 GB of disk in all) and asks. *No* changes nothing. `--container` answers yes.
+3. It then installs the packages in the container and builds there.
+
+`build/container.txt` names the container, so the applications menu's entries, Steam's shortcut, `play-ssbu.sh` and
+the launcher all go on in it by themselves. To use a distrobox or toolbox of your own, enter it and run the installer
+there: it is remembered the same way. Build, shader preparation and game must run in the same one, since the shaders
+are prepared for the graphics driver in it. Keep OpenSmash in your home folder, which the container sees. Remove the container with
+`distrobox rm --force opensmash` or `toolbox rm --force opensmash`; the next installer run offers a new one.
+
+`SSBU_CONTAINER=0` ignores the container. `--host-packages` adds the packages to the system itself after all, with
+the risks above (SteamOS also needs `sudo steamos-readonly disable`). This flow has been checked with stand-ins for the
+two tools only, not yet on one of these systems: please report how it goes.
 
 ### Steam Deck and Game Mode
 
@@ -141,7 +164,7 @@ The mod manager is the same as on Windows and macOS. These fixes make it work fu
   (`7zz`, `7z`, `7za`), `unrar` or `unar`, whichever is installed. The setup also adds `py7zr`,
   which opens .7z on its own. For .rar you need one of those programs. Arch and SteamOS usually have
   `bsdtar` already. On Fedora install `bsdtar` or `7zip`. On Bazzite and other image-based systems
-  use `rpm-ostree install bsdtar`. On Debian and Ubuntu install `libarchive-tools` or `7zip`.
+  install `bsdtar` in OpenSmash's container (`sudo dnf install bsdtar` there). On Debian and Ubuntu install `libarchive-tools` or `7zip`.
 - **The game being open is noticed.** The mod manager no longer applies mods under a running game
   on Linux.
 - **Its window opens** in a Flatpak Chrome, Chromium, Brave or Edge, too.
@@ -154,53 +177,57 @@ the build needs, finds your game files, and builds the game. It needs:
 - **An x86-64 PC with AVX2** (recommended) **or at the least SSE4.2** (x86-64-v2: the game is built for it, and is
   expected to run slower; [the instruction set](BUILDING.md#the-instruction-set)), a Vulkan driver, and 8 GB of RAM or
   more (16 GB builds faster).
-- **About 30 GB of free space**, and an internet connection.
+- **15 GB of free space**, and an internet connection. The installer checks it and stops when there is less. Installed, OpenSmash
+  takes about 8.1 GB. Your game files are not in that: they stay where they are. It needs 32 GB free with *Save disk space* off,
+  and 22 GB when clang has to make the whole game. (1 GB is 1,000,000,000 bytes.)
 - **Your password for `sudo`**, to install packages. It knows the package managers of Ubuntu,
-  Debian, Linux Mint, Fedora, Arch, Manjaro and openSUSE, and the families built on them. On an
-  image-based Fedora (Silverblue, Kinoite, Bazzite, Bluefin, Aurora and the like), whose system
-  folders are read-only, it adds them with `rpm-ostree`, to the running system where it can. If
-  they can only come with the next start, it says so: restart the PC and run the installer again.
-  On SteamOS (a Steam Deck), make the system folders writable first with
-  `sudo steamos-readonly disable`, and give the `deck` user a password with `passwd` if it has
-  none. If pacman then says its keyring isn't set up, run `sudo pacman-key --init` and
-  `sudo pacman-key --populate archlinux holo`. SteamOS leaves every package's header files out;
-  the installer puts back the ones the build needs. A SteamOS update puts the system back as it
-  was, so if something is missing after one, run the installer again.
+  Debian, Linux Mint, Fedora, Arch, Manjaro and openSUSE, and the families built on them. It first looks at what is
+  there already (a compiler that works, each library with its headers), whatever package it came from, and installs
+  only the rest. On an image-based system (Silverblue, Kinoite, Bazzite, Bluefin, Aurora, SteamOS) it downloads
+  a build kit of its own instead, and needs no password: [Image-based systems](#image-based-systems).
 - **Your own game files**: the game (its `.nca` files, or an `.nsp` or `.xci`), with its 13.0.5
   update (unless your dump has 13.0.5 merged in) and your DLC if you have it; your keys
   (`prod.keys` and `title.keys`); and your firmware's `.nca` files. An emulator's own folders work
   as they are, with the game updated to 13.0.5 there.
 
-1. **Download OpenSmash.** On the [GitHub page](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate), click
-   **Code > Download ZIP**, then unpack it in your home folder, for example as `~/OpenSmash`.
+1. **Download OpenSmash.** There are two versions; take one:
+
+   - **The normal version**, to play: on the [GitHub page](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate), click
+     **Code > Download ZIP**, then unpack it in your home folder, for example as `~/OpenSmash`.
+   - **A test version**, only for testers (its name ends in `-rc.` and a number): **not** *Code > Download ZIP*, which gives
+     you the normal version. Open the test version's own page under
+     [Releases](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/releases), download **Source code (zip)** there, and unpack it
+     in a folder of its own, for example `~/OpenSmash-test`.
 2. **Open a terminal in that folder.** Open the folder in your file manager, right-click an empty
-   area, and choose **Open in Terminal**.
+   area, and choose **Open Terminal Here** (KDE) or **Open in Terminal** (GNOME).
 3. **Run the installer:**
 
    ```bash
    bash install-opensmash.sh
    ```
 
-4. **Answer its questions.** It asks for three folders, and fills in yuzu's, its forks' (Eden,
-   Citron, Sudachi, Suyu) or Ryujinx's own folders when it finds them, Flatpak installs included.
-   Press <kbd>Enter</kbd> to keep a folder in [brackets], or type another:
+4. **Answer its four questions.** They come in this order:
 
-   | Folder | What's in it | For example |
+   | Question | What to give | For example |
    | :--- | :--- | :--- |
-   | Keys | `prod.keys` and `title.keys` | `~/MyKeys` |
-   | Firmware | your firmware's `.nca` files | `~/MyFirmware` |
-   | Game | the game's files, with its 13.0.5 update and DLC | `~/MyDump` |
+   | 1. Keys folder | the folder with `prod.keys` and `title.keys` | `~/MyKeys` |
+   | 2. Firmware folder | optional: the folder with your firmware's `.nca` files; <kbd>Enter</kbd> goes on without it | `~/MyFirmware` |
+   | 3. Game folder | the folder with the game's files, with its 13.0.5 update and DLC | `~/MyGame` |
+   | 4. Online name | the name other players see | `Mario64` |
 
-   It checks each one and says what it found, then asks for the name other players see online. A
-   game that isn't version 13.0.5 is refused, with what to add.
-5. **Wait for the build.** The first one compiles the whole game: from one to a few hours,
-   depending on the processor and the memory. Later ones redo only what changed. If it stops, run
+   Type the folder's path and press <kbd>Enter</kbd>. In KDE you can also drag the folder from the file manager into the
+   terminal. It fills in yuzu's, its forks' (Eden, Citron, Sudachi, Suyu) or Ryujinx's own folders in [brackets] when it finds
+   them, Flatpak installs included: <kbd>Enter</kbd> alone keeps what stands there. It checks each folder and says what it
+   found. A game that isn't version 13.0.5 is refused, with what to add.
+5. **Wait for "Everything is ready."** The first time it compiles the whole game and then makes the shaders: about
+   12 minutes in all on a PC with 4 cores (measured on an i5-7400), longer on a slower one. (OpenSmash's own compiler makes most of it. When that one cannot
+   run on your PC, the build says so and clang makes all of it, which takes one to a few hours; `SSBU_OCC=0` before the
+   command asks for that.) Later ones redo only what changed. If it stops, run
    `bash install-opensmash.sh` again: it carries on where it stopped. Everything it says also
    goes to `install.log`. While it writes the game's code as C, then while it compiles it, a line
    now and then shows how far it has got and the time left. The time left appears once the first
    files are compiled. Most terminals also show it in the window's title.
-6. **Play:** run `./play-ssbu.sh` in the folder, or choose **OpenSmash** in your applications
-   menu.
+6. **Play:** choose **OpenSmash** in your applications menu, or run `./play-ssbu.sh` in the folder.
 
 The installer's steps:
 
@@ -213,7 +240,7 @@ The installer's steps:
 | 5. DXVK and vkd3d | Downloads DXVK 3.1.1, vkd3d 2.1 and their headers into `deps/linux-toolchain`, each checked against its SHA-256. |
 | 6. Your files | Asks for the three folders and the online name. |
 | 7. Launchers | Adds OpenSmash to the applications menu. |
-| 8. Build | Takes the program, fonts, data, DLC and fighters out of your files, then builds `build-linux/ssbu`. |
+| 8. Build | Takes the program, fonts, data, DLC and fighters out of your files, builds `build-linux/ssbu`, then makes the shaders. |
 
 Running it again later updates OpenSmash and builds again what the update changed. Its options:
 
@@ -267,8 +294,8 @@ The game's graphics programs (*shaders*) are made the first time each one is nee
 a new effect can show a moment late once. To make them all in advance, run
 `bash launchers/prepare-shaders.sh` from a terminal (on a Steam Deck: in Desktop Mode). It shows a
 progress bar with the time left, runs at low priority, and keeps the PC awake meanwhile. A first run
-makes about 65,000 shaders: half an hour on a 16-thread desktop, and probably an hour or two on
-a Steam Deck. You can stop it with Ctrl+C and start it again later; what is done stays done. It
+takes about 5 minutes on a PC with 4 cores, longer on a slower one. You can stop it with Ctrl+C and
+start it again later; what is done stays done. It
 needs the game built first, and the game files where they were. It prepares the first step, the
 shader programs themselves.
 
@@ -322,6 +349,27 @@ keeps the driver from trimming the game's folder, and `__GL_SHADER_DISK_CACHE_SI
 (8 GB by default, in bytes as the driver reads it; the driver's own default stopped a warm pass at about 1 GiB;
 `SSBU_NV_CACHE_GB=0`: not set). Setting `__GL_SHADER_DISK_CACHE_PATH` yourself, or `SSBU_NV_CACHE=0`, keeps the
 driver's own folder.
+
+On AMD and Intel (Mesa), the warm pass puts the compiled GPU code in `~/.cache/opensmash/mesa`, up to
+`SSBU_MESA_CACHE_GB` (4 by default), and the game uses that folder once it is there. Mesa's shared folder is kept under
+1 GB by every program that writes to it, and a full warm pass alone is 942 MB (#753). A game started from Steam did
+not see it either, since Steam points Mesa at a folder of its own. `MESA_SHADER_CACHE_DIR` of your own, or
+`SSBU_MESA_CACHE=0`, keeps Mesa's choice.
+
+DXVK keeps its converted shaders in `~/.cache/dxvk`. DXVK 3.1.1 throws the whole file away when its last entry is cut
+short, which a game or warm pass that is killed leaves behind. Before it starts DXVK, the game now cuts such a file
+back to its last whole entry, and only one copy of the game or warm pass uses the file at a time; a second one waits up
+to 15 seconds, then runs without it. `SSBU_DXVK_CACHE_GUARD=0` turns both off.
+
+With NVIDIA's own driver (555 or later), the Vulkan renderer lets the card fetch the vertices, and the driver compiles the
+programs in about half the time. The game asks the card at its start for everything this needs. If something is missing,
+the programs fetch the vertices, as on other cards, and the game leaves `vertices_by_program.txt` in `dump/shadercache` so that the
+shader preparation makes those programs too. `SSBU_VK_VERTEX_INPUT=0` or `1` decides by hand; delete the prepared shaders after a change
+only if you want their space back, since each kind has file names of its own.
+
+A warm pass that is cut short (the launcher closed, the PC turned off) is taken up again at the launcher's next start;
+`python tools/shader_aot.py --warm-only` does it by hand. It saves what it drew every minute, and renews its device
+every 2,048 shaders, because a device keeps the memory of every pipeline it made (some 200 MB a thousand).
 
 The rest of this guide is about the package from Windows, apart from those sections.
 
@@ -401,8 +449,9 @@ players see and keeps it in `online_name.txt`.
 
 - To play offline, use `bash run-offline.sh`, or write `off` in `online_server.txt`. If the lobby
   doesn't answer, the game plays offline by itself after a few seconds.
-- The word `off` in `online_direct.txt` keeps all of a room's traffic going through the lobby,
-  as on Windows: no direct connections, so the other players don't learn your internet address.
+- **Always use the relay** in the settings (the word `on` in `config/online_rooms_relay.txt`, or no such file: the launcher asks before the first online game) keeps all
+  of a room's or an arena's traffic going through the lobby, as on Windows: no direct connections, so
+  the other players don't learn your internet address. Quickplay and Ranked always go through it.
 
 ## In a VMware virtual machine
 
@@ -449,6 +498,9 @@ SDL mappings for pads SDL doesn't know.
 | + / − | Enter (not with Alt) / Backspace |
 | Right stick | I / J / K / L |
 
+**Controllers > Keyboard controls** in the game's settings switches to the
+[leverless layout](PLAYING.md#leverless-keyboard-controls) (W A S D) instead.
+
 | Key | What it does |
 | :--- | :--- |
 | F1 | Overlay |
@@ -482,7 +534,7 @@ log names each pad as it connects, with its type and GUID.
 | `pacing = display` | Follows the monitor's refreshes on Windows; on Linux, it's the clock. |
 | `latency`, `hide_cursor` | As on Windows: 1–3 frames the GPU may work ahead, and hiding the idle mouse pointer. |
 | `render_scale` | As on Windows: draws the picture this many times bigger than 1920 × 1080 (`0.5`–`4`, or `auto` to match the screen at start). On a software Vulkan driver such as llvmpipe, keep `1`. |
-| `renderer` | `dxvk` (default): Direct3D 11 through DXVK, as above. `vulkan` asks for the Vulkan renderer that is in development; the Linux build has no Vulkan renderer of its own yet, so the log says so and DXVK draws. |
+| `renderer` | As on Windows: `auto` (default) draws with Vulkan, and with Direct3D 11 through DXVK where Vulkan cannot start or stopped the game in its first seconds twice in a row. `vulkan` or `direct3d11` asks for that one. |
 
 **Shaders:** this folder carries the Windows build's compiled shaders that the game has used. Any
 other shader is compiled the first time it's needed, so a new effect can show a moment late once.
@@ -522,6 +574,16 @@ The Windows build's ahead-of-time shaders (`python tools\shader_aot.py`) aren't 
 1.5 GB). On Linux, `bash launchers/prepare-shaders.sh` makes them, then draws them once through
 DXVK so its pipelines and the driver's GPU code are made in advance
 ([above](#shaders-and-first-time-stutter)).
+
+### The processor's speed
+
+While its window is open the game asks the desktop's power profile service (power-profiles-daemon, or tuned-ppd on
+Fedora and Bazzite) for the **performance** profile, as a program is allowed to; in the balanced one a processor can
+stay at half its speed during a fight. The profile you had chosen is back as soon as the game ends, also after a crash.
+It is not asked for on battery, nor with the power saver profile on. `SSBU_POWER_PROFILE=0` never asks, `=1` asks in
+those two cases too. Without the service nothing changes; the log has one `[power]` line either way.
+A game started from the launcher leaves this to the launcher: it asks once, at the first game, and holds the profile
+until you close it, so that the service isn't asked at every start and every end (Fedora's can stop answering after a few).
 
 ## Other launchers
 
